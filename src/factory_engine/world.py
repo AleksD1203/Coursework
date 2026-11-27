@@ -23,6 +23,8 @@ TEntity = TypeVar("TEntity", bound=Entity)
 
 
 class World:
+    """2D grid spatial index, sorted entity buckets, deposits, and simulation metadata."""
+
     def __init__(self, width: int, height: int) -> None:
         w = require_strict_int(width, "width")
         h = require_strict_int(height, "height")
@@ -48,6 +50,7 @@ class World:
         self.tick: int = 0
         self.next_item_uid: int = 1
         self.topology_version: int = 0
+        self._sorted_entities: list[Entity] | None = None
 
     def allocate_item_uid(self) -> int:
         uid = self.next_item_uid
@@ -55,11 +58,9 @@ class World:
         return uid
 
     def in_bounds(self, x: int, y: int) -> bool:
-        """Return True if (x, y) lies inside the world grid."""
         return 0 <= x < self.width and 0 <= y < self.height
 
     def rect_in_bounds(self, x: int, y: int, width: int, height: int) -> bool:
-        """Return True if a non-empty box (x, y, width, height) lies fully inside the grid."""
         if width <= 0 or height <= 0:
             return False
         return (
@@ -73,7 +74,6 @@ class World:
         return y * self.width + x
 
     def get_entity_at(self, x: int, y: int) -> Entity | None:
-        """Return the entity occupying cell (x, y) in O(1), or None if empty/out of bounds."""
         cx = require_strict_int(x, "x")
         cy = require_strict_int(y, "y")
         if not self.in_bounds(cx, cy):
@@ -81,14 +81,12 @@ class World:
         return self.cells[self._cell_index(cx, cy)]
 
     def get_belt_at(self, x: int, y: int) -> Belt | None:
-        """Return the Belt at cell (x, y), or None if absent or a different entity type."""
         entity = self.get_entity_at(x, y)
         if isinstance(entity, Belt):
             return entity
         return None
 
     def can_place_rect(self, x: int, y: int, width: int, height: int) -> bool:
-        """Return True if every cell in (x, y, width, height) is in bounds and unoccupied."""
         if not self.rect_in_bounds(x, y, width, height):
             return False
         for dy in range(height):
@@ -103,7 +101,6 @@ class World:
         bisect.insort(target_list, entity, key=lambda item: item.sort_key())
 
     def add_entity(self, entity: Entity) -> bool:
-        """Insert a constructed entity into the grid if its footprint is free."""
         if not self.can_place_rect(entity.x, entity.y, entity.width, entity.height):
             return False
 
@@ -113,6 +110,7 @@ class World:
         self.entities[(entity.x, entity.y)] = entity
         self._insert_sorted_by_type(entity)
         self.topology_version += 1
+        self._sorted_entities = None
         return True
 
     def place_entity(
@@ -124,14 +122,12 @@ class World:
         *,
         tier: int = 1,
     ) -> Entity | None:
-        """Construct and place an entity, returning it on success or None if blocked."""
         entity = create_entity(entity_type, x, y, direction, tier=tier)
         if not self.add_entity(entity):
             return None
         return entity
 
     def remove_entity_at(self, x: int, y: int) -> Entity | None:
-        """Remove the entity occupying cell (x, y), returning it or None if absent."""
         entity = self.get_entity_at(x, y)
         if entity is None:
             return None
@@ -143,6 +139,7 @@ class World:
         self.by_type[entity.entity_type].remove(entity)
         entity.network_id = None
         self.topology_version += 1
+        self._sorted_entities = None
         return entity
 
     def add_resource_patch(
@@ -154,7 +151,6 @@ class World:
         resource: str,
         amount: int,
     ) -> None:
-        """Add or replace ore deposits across rectangle (x, y, w, h) atomically."""
         rx = require_strict_int(x, "x")
         ry = require_strict_int(y, "y")
         rw = require_strict_int(w, "w")
@@ -185,7 +181,6 @@ class World:
                     )
 
     def get_deposit_at(self, x: int, y: int) -> Deposit | None:
-        """Return the active deposit at (x, y), or None if absent/depleted/out of bounds."""
         cx = require_strict_int(x, "x")
         cy = require_strict_int(y, "y")
         if not self.in_bounds(cx, cy):
@@ -196,13 +191,11 @@ class World:
         return deposit
 
     def cleanup_depleted_deposit(self, x: int, y: int) -> None:
-        """Remove a depleted deposit entry from the map."""
         deposit = self.deposits.get((x, y))
         if deposit is not None and deposit.is_depleted():
             del self.deposits[(x, y)]
 
     def get_deposits_under_entity(self, entity: Entity) -> list[Deposit]:
-        """Return active deposits underneath entity cells in deterministic (x, y) order."""
         found: list[Deposit] = []
         for cx, cy in sorted(entity.occupied_cells()):
             deposit = self.get_deposit_at(cx, cy)
@@ -211,14 +204,12 @@ class World:
         return found
 
     def get_entities_of_type(self, entity_type: str | EntityType) -> list[Entity]:
-        """Return a copy of the sorted entity list for the given entity type."""
         et = parse_entity_type(entity_type)
         return list(self.by_type[et])
 
     def get_entities_of_class(
         self, entity_type: EntityType, entity_cls: type[TEntity]
     ) -> list[TEntity]:
-        """Return a typed list of entities for entity_type, raising TypeError on mismatch."""
         typed: list[TEntity] = []
         for entity in self.by_type[entity_type]:
             if not isinstance(entity, entity_cls):
@@ -230,15 +221,15 @@ class World:
         return typed
 
     def get_all_entities(self) -> list[Entity]:
-        """Return all entities in deterministic (x, y) order."""
-        result = list(self.entities.values())
-        result.sort(key=lambda entity: entity.sort_key())
-        return result
+        if self._sorted_entities is None:
+            result = list(self.entities.values())
+            result.sort(key=lambda entity: (entity.x, entity.y))
+            self._sorted_entities = result
+        return list(self._sorted_entities)
 
     def iter_entities_in_box(
         self, min_x: int, min_y: int, max_x: int, max_y: int
     ) -> list[Entity]:
-        """Return distinct entities occupying cells within the clipped inclusive box."""
         x0 = max(0, min_x)
         x1 = min(self.width - 1, max_x)
         y0 = max(0, min_y)
@@ -262,7 +253,6 @@ class World:
         entity_type: str | EntityType | None = None,
         rect: Rect | tuple[int, int, int, int] | None = None,
     ) -> list[Entity]:
-        """Return sorted entities filtered by optional entity_type and overlapping rect."""
         if entity_type is not None:
             candidates = self.get_entities_of_type(entity_type)
         else:
@@ -284,7 +274,6 @@ class World:
         self,
         rect: Rect | tuple[int, int, int, int] | None = None,
     ) -> list[Deposit]:
-        """Return active deposits sorted by (x, y), optionally filtered by rect overlap."""
         parsed_rect = parse_rect(rect) if rect is not None else None
         found: list[Deposit] = []
         for coord in sorted(self.deposits):

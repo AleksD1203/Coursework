@@ -28,6 +28,30 @@ from factory_engine.world import World
 
 
 LANE_OFFSET = 0.25
+_INV_TILE_LEN = 1.0 / TILE_LEN
+
+_DIR_VECTORS: dict[Direction, tuple[int, int, int, int]] = {
+    d: (*d.delta(), *d.turn_left().delta()) for d in Direction
+}
+_SIMPLE_ENTITY_TYPES = frozenset(
+    (EntityType.BELT, EntityType.POLE, EntityType.GENERATOR)
+)
+
+
+def _belt_item_world_coords_fast(
+    tile_x: int,
+    tile_y: int,
+    direction: Direction,
+    lane_side: LaneSide,
+    pos: int,
+) -> tuple[float, float]:
+    dx, dy, lx, ly = _DIR_VECTORS[direction]
+    along = pos * _INV_TILE_LEN - 0.5
+    perp = LANE_OFFSET if lane_side is LaneSide.LEFT else -LANE_OFFSET
+    return (
+        tile_x + 0.5 + dx * along + lx * perp,
+        tile_y + 0.5 + dy * along + ly * perp,
+    )
 
 
 def belt_item_world_coords(
@@ -44,27 +68,12 @@ def belt_item_world_coords(
     pos_val = require_strict_int(pos, "pos")
     if pos_val < 0 or pos_val > MAX_POS:
         raise ValueError(f"Item pos out of range 0..{MAX_POS}: {pos_val}")
-
-    dx, dy = direction.delta()
-    lx, ly = direction.turn_left().delta()
-    along = (pos_val / TILE_LEN) - 0.5
-    perp = LANE_OFFSET if side is LaneSide.LEFT else -LANE_OFFSET
-
-    return (
-        tx + 0.5 + dx * along + lx * perp,
-        ty + 0.5 + dy * along + ly * perp,
-    )
+    return _belt_item_world_coords_fast(tx, ty, direction, side, pos_val)
 
 
 @dataclass(frozen=True, slots=True)
 class EntityView:
-    """Read-only entity projection.
-
-    satisfaction is in thousandths (1000 == 100% power; 0 if unpowered or non-consumer).
-    progress is in thousandths of a full-power tick (miners, assemblers, inserters).
-    recipe_id/input_buffer/output_buffer apply to assemblers (output_buffer also to miners);
-    state/held_item apply to inserters; inventory applies to chests.
-    """
+    """Read-only entity projection."""
 
     entity_type: EntityType
     x: int
@@ -148,48 +157,113 @@ def build_entity_view(
     entity: Entity,
     power_system: PowerSystem,
 ) -> EntityView:
-    satisfaction = power_system.get_satisfaction_for_entity(entity)
+    net_id = entity.network_id
+    if net_id is not None:
+        network = power_system.networks.get(net_id)
+        satisfaction = network.satisfaction if network is not None else 0
+    else:
+        satisfaction = 0
 
-    progress = 0
-    recipe_id: str | None = None
-    state: InserterState | None = None
-    held_item: str | None = None
-    input_buffer: tuple[tuple[str, int], ...] = ()
-    output_buffer: tuple[tuple[str, int], ...] = ()
-    inventory: tuple[tuple[str, int], ...] = ()
+    et = entity.entity_type
+    if et in _SIMPLE_ENTITY_TYPES:
+        return EntityView(
+            et,
+            entity.x,
+            entity.y,
+            entity.width,
+            entity.height,
+            entity.tier,
+            entity.direction,
+            net_id,
+            satisfaction,
+        )
+
+    if isinstance(entity, Inserter):
+        held = entity.held
+        return EntityView(
+            et,
+            entity.x,
+            entity.y,
+            entity.width,
+            entity.height,
+            entity.tier,
+            entity.direction,
+            net_id,
+            satisfaction,
+            entity.progress,
+            None,
+            entity.state,
+            held.item_type if held is not None else None,
+        )
+
+    if isinstance(entity, Chest):
+        return EntityView(
+            et,
+            entity.x,
+            entity.y,
+            entity.width,
+            entity.height,
+            entity.tier,
+            entity.direction,
+            net_id,
+            satisfaction,
+            0,
+            None,
+            None,
+            None,
+            (),
+            (),
+            entity.inventory.items_sorted(),
+        )
 
     if isinstance(entity, Miner):
-        progress = entity.progress
-        output_buffer = entity.output_buffer.items_sorted()
-    elif isinstance(entity, Assembler):
-        progress = entity.progress
-        recipe_id = entity.recipe_id
-        input_buffer = entity.input_buffer.items_sorted()
-        output_buffer = entity.output_buffer.items_sorted()
-    elif isinstance(entity, Inserter):
-        progress = entity.progress
-        state = entity.state
-        held_item = entity.held.item_type if entity.held is not None else None
-    elif isinstance(entity, Chest):
-        inventory = entity.inventory.items_sorted()
+        return EntityView(
+            et,
+            entity.x,
+            entity.y,
+            entity.width,
+            entity.height,
+            entity.tier,
+            entity.direction,
+            net_id,
+            satisfaction,
+            entity.progress,
+            None,
+            None,
+            None,
+            (),
+            entity.output_buffer.items_sorted(),
+        )
+
+    if isinstance(entity, Assembler):
+        return EntityView(
+            et,
+            entity.x,
+            entity.y,
+            entity.width,
+            entity.height,
+            entity.tier,
+            entity.direction,
+            net_id,
+            satisfaction,
+            entity.progress,
+            entity.recipe_id,
+            None,
+            None,
+            entity.input_buffer.items_sorted(),
+            entity.output_buffer.items_sorted(),
+        )
 
     return EntityView(
-        entity_type=entity.entity_type,
-        x=entity.x,
-        y=entity.y,
-        width=entity.width,
-        height=entity.height,
-        tier=entity.tier,
-        direction=entity.direction,
-        network_id=entity.network_id,
-        satisfaction=satisfaction,
-        progress=progress,
-        recipe_id=recipe_id,
-        state=state,
-        held_item=held_item,
-        input_buffer=input_buffer,
-        output_buffer=output_buffer,
-        inventory=inventory,
+        et,
+        entity.x,
+        entity.y,
+        entity.width,
+        entity.height,
+        entity.tier,
+        entity.direction,
+        net_id,
+        satisfaction,
     )
 
 
@@ -198,43 +272,39 @@ def build_belt_item_view(
     lane_side: LaneSide,
     item: BeltItem,
 ) -> BeltItemView:
-    wx, wy = belt_item_world_coords(
-        tile_x=belt.x,
-        tile_y=belt.y,
-        direction=belt.direction,
-        lane_side=lane_side,
-        pos=item.pos,
+    wx, wy = _belt_item_world_coords_fast(
+        belt.x, belt.y, belt.direction, lane_side, item.pos
     )
     return BeltItemView(
-        uid=item.uid,
-        item_type=item.item_type,
-        tile_x=belt.x,
-        tile_y=belt.y,
-        lane=lane_side,
-        pos=item.pos,
-        world_x=wx,
-        world_y=wy,
+        item.uid,
+        item.item_type,
+        belt.x,
+        belt.y,
+        lane_side,
+        item.pos,
+        wx,
+        wy,
     )
 
 
 def build_deposit_view(deposit: Deposit) -> DepositView:
     return DepositView(
-        x=deposit.x,
-        y=deposit.y,
-        item_type=deposit.item_type,
-        amount=deposit.amount,
+        deposit.x,
+        deposit.y,
+        deposit.item_type,
+        deposit.amount,
     )
 
 
 def build_power_network_view(network: PowerNetwork) -> PowerNetworkView:
     return PowerNetworkView(
-        network_id=network.network_id,
-        pole_coords=tuple(sorted((p.x, p.y) for p in network.poles)),
-        generator_coords=tuple(sorted((g.x, g.y) for g in network.generators)),
-        consumer_coords=tuple(sorted((c.x, c.y) for c in network.consumers)),
-        production_kw=network.production_kw,
-        consumption_kw=network.consumption_kw,
-        satisfaction=network.satisfaction,
+        network.network_id,
+        tuple((p.x, p.y) for p in network.poles),
+        tuple((g.x, g.y) for g in network.generators),
+        tuple((c.x, c.y) for c in network.consumers),
+        network.production_kw,
+        network.consumption_kw,
+        network.satisfaction,
     )
 
 
@@ -301,12 +371,12 @@ def build_world_snapshot(
         wire_edges = tuple(all_edges)
 
     return WorldSnapshot(
-        tick=world.tick,
-        width=world.width,
-        height=world.height,
-        entities=entities,
-        belt_items=belt_items,
-        deposits=deposits,
-        power_networks=networks,
-        wire_edges=wire_edges,
+        world.tick,
+        world.width,
+        world.height,
+        entities,
+        belt_items,
+        deposits,
+        networks,
+        wire_edges,
     )

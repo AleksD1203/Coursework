@@ -34,6 +34,8 @@ from factory_engine.constants import (
 
 
 class ItemBuffer:
+    """Encapsulated item counter with capacity enforcement and no zero entries."""
+
     def __init__(
         self,
         *,
@@ -45,19 +47,15 @@ class ItemBuffer:
         self._max_per_item: int | None = max_per_item
 
     def total(self) -> int:
-        """Return total number of items stored across all item types."""
         return sum(self._counts.values())
 
     def is_empty(self) -> bool:
-        """Return True when the buffer stores no items."""
         return not self._counts
 
     def get(self, item_type: str) -> int:
-        """Return stored count of item_type (0 if absent)."""
         return self._counts.get(item_type, 0)
 
     def can_add(self, item_type: str, count: int = 1) -> bool:
-        """Return True if adding count units of item_type respects capacity limits."""
         if self._max_total is not None and self.total() + count > self._max_total:
             return False
         if (
@@ -68,7 +66,6 @@ class ItemBuffer:
         return True
 
     def add(self, item_type: str, count: int = 1) -> bool:
-        """Validate arguments and add count units if capacity allows."""
         name = validate_item_name(item_type)
         amount = require_strict_int(count, "count")
         if amount <= 0:
@@ -81,7 +78,6 @@ class ItemBuffer:
     def take_matching(
         self, predicate: Callable[[str], bool] | None = None
     ) -> str | None:
-        """Remove and return 1 unit of the first sorted item accepted by predicate."""
         for item_type in sorted(self._counts):
             if predicate is None or predicate(item_type):
                 remaining = self._counts[item_type] - 1
@@ -93,7 +89,6 @@ class ItemBuffer:
         return None
 
     def has_all(self, requirements: Mapping[str, int]) -> bool:
-        """Return True if the buffer contains at least the required counts."""
         return all(
             self._counts.get(item_type, 0) >= needed
             for item_type, needed in requirements.items()
@@ -110,15 +105,16 @@ class ItemBuffer:
                 self._counts[item_type] = remaining
 
     def items_sorted(self) -> tuple[tuple[str, int], ...]:
-        """Return an immutable sorted tuple of (item_type, count) pairs."""
+        if not self._counts:
+            return ()
+        if len(self._counts) == 1:
+            return tuple(self._counts.items())
         return tuple(sorted(self._counts.items()))
 
     def as_dict(self) -> dict[str, int]:
-        """Return a fresh sorted dictionary copy of stored counts."""
         return dict(sorted(self._counts.items()))
 
     def load_counts(self, counts: Mapping[str, int]) -> None:
-        """Validate and atomically replace buffer contents from deserialized data."""
         loaded: dict[str, int] = {}
         running_total = 0
         for raw_name, raw_count in counts.items():
@@ -159,6 +155,8 @@ class ItemBuffer:
 
 @dataclass
 class Deposit:
+    """Single-cell ore deposit on the world grid."""
+
     x: int
     y: int
     item_type: str
@@ -176,7 +174,6 @@ class Deposit:
         return self.amount == 0
 
     def extract_one(self) -> bool:
-        """Extract 1 unit of ore if available."""
         if self.amount <= 0:
             return False
         self.amount -= 1
@@ -185,6 +182,8 @@ class Deposit:
 
 @dataclass(frozen=True, slots=True)
 class BeltItem:
+    """Immutable item located at an integer offset along a belt lane."""
+
     uid: int
     item_type: str
     pos: int
@@ -197,6 +196,17 @@ class BeltItem:
         pos = require_strict_int(self.pos, "item.pos")
         if pos < 0 or pos > MAX_POS:
             raise ValueError(f"Item pos out of range 0..{MAX_POS}: {pos}")
+
+    def _with_pos(self, new_pos: int) -> "BeltItem":
+        if new_pos == self.pos:
+            return self
+        if new_pos < 0 or new_pos > MAX_POS:
+            raise ValueError(f"Item pos out of range 0..{MAX_POS}: {new_pos}")
+        clone = object.__new__(BeltItem)
+        object.__setattr__(clone, "uid", self.uid)
+        object.__setattr__(clone, "item_type", self.item_type)
+        object.__setattr__(clone, "pos", new_pos)
+        return clone
 
 
 def _validate_sorted_lane_items(items: Sequence[BeltItem]) -> None:
@@ -212,6 +222,8 @@ def _validate_sorted_lane_items(items: Sequence[BeltItem]) -> None:
 
 
 class Lane:
+    """Encapsulated belt lane that maintains descending order and spacing >= ITEM_SPACING."""
+
     def __init__(self, items: Sequence[BeltItem] | None = None) -> None:
         self._items: list[BeltItem] = []
         if items is not None:
@@ -221,7 +233,6 @@ class Lane:
 
     @property
     def items(self) -> tuple[BeltItem, ...]:
-        """Read-only snapshot of items ordered from front (highest pos) to back."""
         return tuple(self._items)
 
     def is_empty(self) -> bool:
@@ -251,13 +262,12 @@ class Lane:
         return True
 
     def replace_items(self, items: Sequence[BeltItem]) -> None:
-        """Atomically replace lane contents after a belt tick, enforcing invariants."""
         new_items = list(items)
-        _validate_sorted_lane_items(new_items)
+        if len(new_items) > 1:
+            _validate_sorted_lane_items(new_items)
         self._items = new_items
 
     def append_back_items(self, items: Sequence[BeltItem]) -> None:
-        """Atomically append handed-off items behind the back item, enforcing invariants."""
         if not items:
             return
         combined = [*self._items, *items]
@@ -265,7 +275,6 @@ class Lane:
         self._items = combined
 
     def take_front_item(self) -> BeltItem | None:
-        """Remove and return the front-most item on the lane, or None if empty."""
         if not self._items:
             return None
         return self._items.pop(0)
@@ -276,6 +285,8 @@ class Lane:
 
 @dataclass(frozen=True, slots=True)
 class HeldItem:
+    """Single item held in an inserter's hand (name and uid always coupled)."""
+
     uid: int
     item_type: str
 
@@ -304,7 +315,7 @@ class IdleState:
 @dataclass(frozen=True, slots=True)
 class SwingingToDropState:
     held: HeldItem
-    progress: int = 0  # thousandths of a full-power tick
+    progress: int = 0
 
     def __post_init__(self) -> None:
         prog = require_strict_int(self.progress, "inserter.progress")
@@ -331,7 +342,7 @@ class WaitingDropState:
 
 @dataclass(frozen=True, slots=True)
 class SwingingBackState:
-    progress: int = 0  # thousandths of a full-power tick
+    progress: int = 0
 
     def __post_init__(self) -> None:
         prog = require_strict_int(self.progress, "inserter.progress")
@@ -357,7 +368,6 @@ def build_inserter_state(
     held: HeldItem | None,
     progress: int,
 ) -> InserterFSMState:
-    """Build a validated inserter FSM state from serialized fields."""
     prog = require_strict_int(progress, "inserter.progress")
     if label is InserterState.IDLE:
         if held is not None or prog != 0:
@@ -380,20 +390,16 @@ def build_inserter_state(
 
 @dataclass(frozen=True, slots=True)
 class DeadEndLink:
-    """Outgoing belt link with no target belt."""
+    pass
 
 
 @dataclass(frozen=True, slots=True)
 class StraightLink:
-    """Outgoing straight or curved link to another belt (lanes map 1:1)."""
-
     target: "Belt"
 
 
 @dataclass(frozen=True, slots=True)
 class SideLoadLink:
-    """Outgoing side-loading link into one specific lane of a target belt."""
-
     target: "Belt"
     target_side: LaneSide
 
@@ -402,6 +408,8 @@ BeltLink = DeadEndLink | StraightLink | SideLoadLink
 
 
 class Entity:
+    """Base class for all grid-aligned factory entities."""
+
     def __init__(
         self,
         entity_type: EntityType,
@@ -418,11 +426,13 @@ class Entity:
         width, height = get_entity_size(entity_type, direction)
         self.width: int = width
         self.height: int = height
-        self.direction: Direction | None = direction
         self.network_id: int | None = None
 
+    @property
+    def direction(self) -> Direction | None:
+        return None
+
     def occupied_cells(self) -> list[tuple[int, int]]:
-        """Return all grid coordinates covered by this entity."""
         return [
             (self.x + dx, self.y + dy)
             for dy in range(self.height)
@@ -430,11 +440,9 @@ class Entity:
         ]
 
     def power_consumption_kw(self) -> int:
-        """Return active power demand in kW."""
         return get_power_consumption_kw(self.entity_type, self.tier)
 
     def power_production_kw(self) -> int:
-        """Return power generation capacity in kW."""
         return get_power_production_kw(self.entity_type)
 
     def sort_key(self) -> tuple[int, int]:
@@ -442,8 +450,6 @@ class Entity:
 
 
 class DirectionalEntity(Entity):
-    direction: Direction
-
     def __init__(
         self,
         entity_type: EntityType,
@@ -454,7 +460,11 @@ class DirectionalEntity(Entity):
         tier: int = 1,
     ) -> None:
         super().__init__(entity_type, x, y, direction, tier=tier)
-        self.direction = direction
+        self._direction: Direction = direction
+
+    @property
+    def direction(self) -> Direction:
+        return self._direction
 
 
 class Belt(DirectionalEntity):
@@ -467,27 +477,22 @@ class Belt(DirectionalEntity):
 
     @property
     def speed(self) -> int:
-        """Movement speed in integer units per tick for this belt's tier."""
         return get_belt_speed(self.tier)
 
     def get_lane(self, lane_side: LaneSide) -> Lane:
-        """Return the Lane object for the specified LaneSide."""
         side = parse_lane_side(lane_side)
         return self.lanes[side.index]
 
     def next_cell(self) -> tuple[int, int]:
-        """Return the grid cell immediately ahead in the direction of travel."""
         dx, dy = self.direction.delta()
         return (self.x + dx, self.y + dy)
 
     def item_count(self) -> int:
-        """Return total number of items across both lanes."""
         return self.lanes[0].count() + self.lanes[1].count()
 
     def can_drop_item(
         self, lane_side: LaneSide = LaneSide.RIGHT, pos: int = DROP_POS
     ) -> bool:
-        """Return True if an item can be placed at pos on the given lane without overlap."""
         return self.get_lane(lane_side).can_insert_at(pos)
 
     def try_drop_item(
@@ -497,10 +502,8 @@ class Belt(DirectionalEntity):
         lane_side: LaneSide = LaneSide.RIGHT,
         pos: int = DROP_POS,
     ) -> bool:
-        """Validate arguments and drop a new item onto the given lane if space permits."""
         validated_name = validate_item_name(item_type)
         lane = self.get_lane(lane_side)
-        # Check spacing before constructing BeltItem so out-of-range pos returns False cleanly.
         if not lane.can_insert_at(pos):
             return False
         return lane.insert_item(BeltItem(uid=uid, item_type=validated_name, pos=pos))
@@ -508,7 +511,6 @@ class Belt(DirectionalEntity):
     def try_take_item(
         self, predicate: Callable[[str], bool] | None = None
     ) -> BeltItem | None:
-        """Take the front item of LEFT lane, else RIGHT lane, matching predicate."""
         for lane in self.lanes:
             front = lane.front_item()
             if front is not None and (predicate is None or predicate(front.item_type)):
@@ -517,8 +519,6 @@ class Belt(DirectionalEntity):
 
 
 class Inserter(DirectionalEntity):
-    """Single-tile robotic arm moving items between pickup_cell and drop_cell."""
-
     def __init__(
         self, x: int, y: int, direction: Direction, *, tier: int = 1
     ) -> None:
@@ -527,7 +527,6 @@ class Inserter(DirectionalEntity):
 
     @property
     def swing_ticks(self) -> int:
-        """Full-power ticks required for one half-swing at this inserter's tier."""
         return get_inserter_swing_ticks(self.tier)
 
     @property
@@ -543,23 +542,19 @@ class Inserter(DirectionalEntity):
         return self.fsm_state.progress
 
     def pickup_cell(self) -> tuple[int, int]:
-        """Return the grid cell behind the inserter from which it picks items."""
         dx, dy = self.direction.opposite().delta()
         return (self.x + dx, self.y + dy)
 
     def drop_cell(self) -> tuple[int, int]:
-        """Return the grid cell ahead of the inserter onto which it drops items."""
         dx, dy = self.direction.delta()
         return (self.x + dx, self.y + dy)
 
 
 class Miner(Entity):
-    """2x2 mining drill extracting ore from underlying deposits."""
-
     def __init__(self, x: int, y: int) -> None:
         super().__init__(EntityType.MINER, x, y)
         self.output_buffer: ItemBuffer = ItemBuffer(max_total=MINER_OUTPUT_TOTAL_LIMIT)
-        self.progress: int = 0  # thousandths of a full-power tick
+        self.progress: int = 0
 
     def can_produce(self) -> bool:
         return self.output_buffer.total() < MINER_OUTPUT_TOTAL_LIMIT
@@ -574,8 +569,6 @@ class Miner(Entity):
 
 
 class Assembler(Entity):
-    """3x3 crafting machine executing a single selected recipe."""
-
     def __init__(self, x: int, y: int) -> None:
         super().__init__(EntityType.ASSEMBLER, x, y)
         self.recipe_id: str | None = None
@@ -585,10 +578,9 @@ class Assembler(Entity):
         self.output_buffer: ItemBuffer = ItemBuffer(
             max_total=ASSEMBLER_OUTPUT_TOTAL_LIMIT
         )
-        self.progress: int = 0  # thousandths of a full-power tick
+        self.progress: int = 0
 
     def set_recipe(self, recipe_id: str | None) -> None:
-        """Select a recipe (or None) and reset crafting progress on any change."""
         if recipe_id is None:
             self.recipe_id = None
             self.progress = 0
@@ -628,7 +620,6 @@ class Assembler(Entity):
         return self.output_buffer.total() + produced_count <= ASSEMBLER_OUTPUT_TOTAL_LIMIT
 
     def finish_craft_cycle(self) -> Recipe:
-        """Consume recipe inputs, add outputs, and return the completed recipe."""
         recipe = self.get_current_recipe()
         if recipe is None:
             raise ValueError("Cannot finish craft cycle without an active recipe")
@@ -645,8 +636,6 @@ class Assembler(Entity):
 
 
 class Chest(Entity):
-    """1x1 storage container holding up to CHEST_ITEM_LIMIT items."""
-
     def __init__(self, x: int, y: int) -> None:
         super().__init__(EntityType.CHEST, x, y)
         self.inventory: ItemBuffer = ItemBuffer(max_total=CHEST_ITEM_LIMIT)
@@ -670,8 +659,6 @@ class Chest(Entity):
 
 
 class Pole(Entity):
-    """1x1 power pole connecting networks within wire_reach and powering supply_radius."""
-
     def __init__(self, x: int, y: int) -> None:
         super().__init__(EntityType.POLE, x, y)
         self.wire_reach: int = POLE_WIRE_REACH
@@ -693,8 +680,6 @@ class Pole(Entity):
 
 
 class Generator(Entity):
-    """2x2 constant-output power generator."""
-
     def __init__(self, x: int, y: int) -> None:
         super().__init__(EntityType.GENERATOR, x, y)
 
@@ -707,7 +692,6 @@ def create_entity(
     *,
     tier: int = 1,
 ) -> Entity:
-    """Factory function constructing a validated entity instance."""
     et = parse_entity_type(entity_type)
     validated_tier = validate_tier(tier)
     if validated_tier != 1 and not supports_tier(et):
