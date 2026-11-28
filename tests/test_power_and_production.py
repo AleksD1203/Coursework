@@ -1,13 +1,102 @@
-from factory_engine import FactoryEngine
+import pytest
+
+from factory_engine import FactoryEngine, InserterState, LaneSide
 from factory_engine.constants import (
-    ASSEMBLER_INPUT_LIMIT,
-    ASSEMBLER_OUTPUT_LIMIT,
-    INSERTER_SWING_TICKS,
+    ASSEMBLER_INPUT_LIMIT_PER_ITEM,
+    ASSEMBLER_OUTPUT_TOTAL_LIMIT,
     MINER_TIME_TICKS,
-    RIGHT_LANE,
-    SAT_ONE,
-    InserterState,
+    SATISFACTION_ONE,
+    get_inserter_swing_ticks,
+    ticks_to_progress,
 )
+from factory_engine.engine import step_inserter
+from factory_engine.entities import (
+    HeldItem,
+    IdleState,
+    SwingingBackState,
+    SwingingToDropState,
+    WaitingDropState,
+)
+
+
+def test_step_inserter_fsm_table():
+    item = HeldItem(uid=1, item_type="iron-ore")
+    swing_ticks = 4
+    full_progress = ticks_to_progress(swing_ticks)
+    no_take = lambda: None
+    do_take = lambda: item
+    fail_drop = lambda _: False
+    ok_drop = lambda _: True
+
+    # Zero power freezes any state without invoking callbacks.
+    for state in (
+        IdleState(),
+        SwingingToDropState(held=item, progress=500),
+        WaitingDropState(held=item),
+        SwingingBackState(progress=500),
+    ):
+        assert step_inserter(state, 0, swing_ticks, do_take, ok_drop) == state
+
+    assert step_inserter(IdleState(), SATISFACTION_ONE, swing_ticks, no_take, ok_drop) == IdleState()
+    assert (
+        step_inserter(IdleState(), SATISFACTION_ONE, swing_ticks, do_take, ok_drop)
+        == SwingingToDropState(held=item, progress=0)
+    )
+
+    assert (
+        step_inserter(
+            SwingingToDropState(held=item, progress=0),
+            SATISFACTION_ONE // 2,
+            swing_ticks,
+            no_take,
+            ok_drop,
+        )
+        == SwingingToDropState(held=item, progress=SATISFACTION_ONE // 2)
+    )
+    assert (
+        step_inserter(
+            SwingingToDropState(held=item, progress=full_progress - 500),
+            500,
+            swing_ticks,
+            no_take,
+            fail_drop,
+        )
+        == WaitingDropState(held=item)
+    )
+    assert (
+        step_inserter(
+            SwingingToDropState(held=item, progress=full_progress - 500),
+            500,
+            swing_ticks,
+            no_take,
+            ok_drop,
+        )
+        == SwingingBackState(progress=0)
+    )
+
+    assert (
+        step_inserter(WaitingDropState(held=item), SATISFACTION_ONE, swing_ticks, no_take, fail_drop)
+        == WaitingDropState(held=item)
+    )
+    assert (
+        step_inserter(WaitingDropState(held=item), SATISFACTION_ONE, swing_ticks, no_take, ok_drop)
+        == SwingingBackState(progress=0)
+    )
+
+    assert (
+        step_inserter(SwingingBackState(progress=0), 500, swing_ticks, no_take, ok_drop)
+        == SwingingBackState(progress=500)
+    )
+    assert (
+        step_inserter(
+            SwingingBackState(progress=full_progress - 500),
+            500,
+            swing_ticks,
+            no_take,
+            ok_drop,
+        )
+        == IdleState()
+    )
 
 
 def test_power_network_split_and_merge():
@@ -16,7 +105,6 @@ def test_power_network_split_and_merge():
     assert e.place_entity("pole", 2, 2)
     assert e.place_entity("miner", 3, 3)
 
-    # second isolated island (distance 10 > 7)
     assert e.place_entity("pole", 12, 2)
     assert e.place_entity("miner", 13, 3)
 
@@ -27,19 +115,17 @@ def test_power_network_split_and_merge():
     m1 = e.get_entity_at(3, 3)
     m2 = e.get_entity_at(13, 3)
     assert m1 is not None and m2 is not None
-    assert m1.satisfaction == SAT_ONE
+    assert m1.satisfaction == SATISFACTION_ONE
     assert m2.satisfaction == 0
 
-    # bridge pole merges both islands
     assert e.place_entity("pole", 7, 2)
     snap = e.snapshot()
     assert len(snap.power_networks) == 1
     assert len(snap.wire_edges) == 2
 
     m2 = e.get_entity_at(13, 3)
-    assert m2 is not None and m2.satisfaction == SAT_ONE
+    assert m2 is not None and m2.satisfaction == SATISFACTION_ONE
 
-    # removing the bridge splits them back
     assert e.remove_entity(7, 2)
     snap = e.snapshot()
     assert len(snap.power_networks) == 2
@@ -54,7 +140,7 @@ def test_power_overload_halves_miner_speed():
     assert e.place_entity("generator", 0, 0)
     assert e.place_entity("pole", 2, 2)
 
-    # 5 poles * 4 miners = 20 miners (1800 kW) on 1 generator (900 kW) -> sat=500
+    # 20 miners (1800 kW) on 1 generator (900 kW) -> satisfaction = 500
     for px in (7, 12, 17, 22, 27):
         assert e.place_entity("pole", px, 2)
         assert e.place_entity("miner", px - 2, 0)
@@ -66,9 +152,8 @@ def test_power_overload_halves_miner_speed():
 
     miner = e.get_entity_at(5, 0)
     assert miner is not None
-    assert miner.satisfaction == SAT_ONE // 2
+    assert miner.satisfaction == SATISFACTION_ONE // 2
 
-    # at 50% power, 1 ore takes 2 * MINER_TIME_TICKS
     e.tick(MINER_TIME_TICKS * 2 - 1)
     miner = e.get_entity_at(5, 0)
     assert miner is not None
@@ -86,7 +171,6 @@ def test_miner_depletes_patch_and_stops():
     e.add_resource_patch(2, 2, 2, 2, "iron-ore", 1)
     assert e.place_entity("miner", 2, 2)
 
-    # unpowered -> no extraction
     e.tick(MINER_TIME_TICKS * 2)
     m = e.get_entity_at(2, 2)
     assert m is not None and m.output_dict() == {}
@@ -100,7 +184,6 @@ def test_miner_depletes_patch_and_stops():
     assert m.output_dict() == {"iron-ore": 4}
     assert e.get_deposits() == ()
 
-    # extra ticks do not spawn phantom ore
     e.tick(MINER_TIME_TICKS * 2)
     m = e.get_entity_at(2, 2)
     assert m is not None
@@ -109,6 +192,7 @@ def test_miner_depletes_patch_and_stops():
 
 
 def test_inserter_fsm_wait_drop_and_power_loss():
+    swing_ticks = get_inserter_swing_ticks(1)
     e = FactoryEngine(10, 8)
     assert e.place_entity("generator", 0, 5)
     assert e.place_entity("pole", 2, 4)
@@ -116,54 +200,72 @@ def test_inserter_fsm_wait_drop_and_power_loss():
     assert e.place_entity("inserter", 2, 2, "E")
     assert e.place_entity("belt", 3, 2, "E")
 
-    # 2 packed plates stop at 255 and 191, blocking DROP_POS=128 (191 - 128 = 63 < 64)
     for _ in range(2):
-        assert e.drop_item_on_belt(3, 2, "iron-plate", RIGHT_LANE)
+        assert e.drop_item_on_belt(3, 2, "iron-plate", LaneSide.RIGHT)
         e.tick(10)
     e.tick(40)
 
     assert e.insert_into_chest(1, 2, "iron-ore", 1)
 
-    # tick 1: pickup -> SWING_TO_DROP
     e.tick(1)
     ins = e.get_entity_at(2, 2)
     assert ins is not None
-    assert ins.state == InserterState.SWING_TO_DROP.value
+    assert ins.state is InserterState.SWING_TO_DROP
     assert ins.held_item == "iron-ore"
 
-    # advance 5 ticks mid-swing, then cut power
     e.tick(5)
     ins = e.get_entity_at(2, 2)
     assert ins is not None
     saved_progress = ins.progress
-    assert saved_progress == 5 * SAT_ONE
+    assert saved_progress == 5 * SATISFACTION_ONE
 
     assert e.remove_entity(2, 4)
     e.tick(20)
     ins = e.get_entity_at(2, 2)
     assert ins is not None
-    assert ins.state == InserterState.SWING_TO_DROP.value
+    assert ins.state is InserterState.SWING_TO_DROP
     assert ins.progress == saved_progress
     assert ins.held_item == "iron-ore"
 
-    # restore power -> finishes swing and blocks in WAIT_DROP
     assert e.place_entity("pole", 2, 4)
-    e.tick(INSERTER_SWING_TICKS - 5)
+    e.tick(swing_ticks - 5)
     ins = e.get_entity_at(2, 2)
     assert ins is not None
-    assert ins.state == InserterState.WAIT_DROP.value
+    assert ins.state is InserterState.WAIT_DROP
     assert ins.held_item == "iron-ore"
 
-    # extend belt to clear jam -> drops item and returns to IDLE
     assert e.place_entity("belt", 4, 2, "E")
     assert e.place_entity("belt", 5, 2, "E")
     e.tick(60)
 
     ins = e.get_entity_at(2, 2)
     assert ins is not None
-    assert ins.state == InserterState.IDLE.value
+    assert ins.state is InserterState.IDLE
     assert ins.held_item is None
     assert e.count_all_items() == {"iron-ore": 1, "iron-plate": 2}
+    e.validate_state()
+
+
+@pytest.mark.parametrize("tier", [1, 2])
+def test_inserter_tier_transfer_timing(tier: int):
+    swing_ticks = get_inserter_swing_ticks(tier)
+    e = FactoryEngine(8, 8)
+    assert e.place_entity("generator", 0, 4)
+    assert e.place_entity("pole", 2, 3)
+    assert e.place_entity("chest", 1, 2)
+    assert e.place_entity("inserter", 2, 2, "E", tier=tier)
+    assert e.place_entity("chest", 3, 2)
+    assert e.insert_into_chest(1, 2, "iron-ore", 1)
+
+    e.tick(swing_ticks)
+    dst = e.get_entity_at(3, 2)
+    assert dst is not None and dst.inventory_dict() == {}
+
+    e.tick(1)
+    dst = e.get_entity_at(3, 2)
+    ins = e.get_entity_at(2, 2)
+    assert dst is not None and dst.inventory_dict() == {"iron-ore": 1}
+    assert ins is not None and ins.state is InserterState.SWING_BACK
     e.validate_state()
 
 
@@ -180,7 +282,6 @@ def test_inserter_filters_items_for_assembler():
     assert not e.set_recipe(1, 2, "gear")
     assert e.set_recipe(3, 2, "gear")
 
-    # gear needs iron-plate, so inserter must ignore iron-ore
     assert e.insert_into_chest(1, 2, "iron-ore", 5)
     assert e.insert_into_chest(1, 2, "iron-plate", 2)
 
@@ -198,14 +299,12 @@ def test_full_ore_to_gear_production_chain():
     e = FactoryEngine(20, 10)
     e.add_resource_patch(1, 2, 2, 2, "iron-ore", 20)
 
-    # power spine
     assert e.place_entity("generator", 0, 6)
     assert e.place_entity("pole", 2, 4)
     assert e.place_entity("pole", 2, 0)
     assert e.place_entity("pole", 7, 0)
     assert e.place_entity("pole", 12, 0)
 
-    # miner -> inserter -> belt -> inserter -> plate asm -> inserter -> gear asm -> inserter -> chest
     assert e.place_entity("miner", 1, 2)
     assert e.place_entity("inserter", 3, 2, "E")
     assert e.place_entity("belt", 4, 2, "E")
@@ -225,7 +324,6 @@ def test_full_ore_to_gear_production_chain():
     assert chest is not None
     assert chest.inventory_dict().get("gear", 0) >= 2
 
-    # iron mass conservation: ore=1, plate=1, gear=2
     counts = e.count_all_items()
     remaining_ore = sum(d.amount for d in e.get_deposits())
     total_mass = (
@@ -235,6 +333,7 @@ def test_full_ore_to_gear_production_chain():
         + remaining_ore
     )
     assert total_mass == 80
+
 
 def test_stalled_factory_unchanged_after_1000_ticks():
     e = FactoryEngine(12, 10)
@@ -250,13 +349,11 @@ def test_stalled_factory_unchanged_after_1000_ticks():
     assert e.place_entity("assembler", 6, 1)
     assert e.set_recipe(6, 1, "iron-plate")
 
-    # also keep a jammed dead-end belt in the same world
     assert e.place_entity("belt", 0, 0, "E")
-    assert e.drop_item_on_belt(0, 0, "iron-plate", RIGHT_LANE)
+    assert e.drop_item_on_belt(0, 0, "iron-plate", LaneSide.RIGHT)
     e.tick(10)
-    assert e.drop_item_on_belt(0, 0, "iron-plate", RIGHT_LANE)
+    assert e.drop_item_on_belt(0, 0, "iron-plate", LaneSide.RIGHT)
 
-    # finish all available ore and settle into complete idle/stall
     e.tick(600)
     e.validate_state()
 
@@ -280,26 +377,23 @@ def test_stalled_factory_unchanged_after_1000_ticks():
 def test_power_consumer_prefers_powered_network_on_overlap():
     e = FactoryEngine(12, 12)
 
-    # diagonal poles at (0, 0) and (6, 6): dist^2 = 72 > 49 (disconnected),
-    # yet both cover the 3x3 assembler at (2, 2) covering x=2..4, y=2..4
-    assert e.place_entity("pole", 0, 0)  # network 0 (unpowered)
-    assert e.place_entity("pole", 6, 6)  # network 1 (powered)
+    assert e.place_entity("pole", 0, 0)
+    assert e.place_entity("pole", 6, 6)
     assert e.place_entity("generator", 7, 7)
     assert e.place_entity("assembler", 2, 2)
 
     asm = e.get_entity_at(2, 2)
     assert asm is not None
     assert asm.network_id == 1
-    assert asm.satisfaction == SAT_ONE
+    assert asm.satisfaction == SATISFACTION_ONE
 
-    net0 = e.power_system.get_network(0)
-    net1 = e.power_system.get_network(1)
-    assert net0 is not None and net0.satisfaction == 0
-    assert net1 is not None and net1.satisfaction == SAT_ONE
-    assert e.power_system.get_total_production() == 900
-    assert e.power_system.get_total_consumption() == 75
+    nets = {net.network_id: net for net in e.snapshot().power_networks}
+    assert nets[0].satisfaction == 0
+    assert nets[1].satisfaction == SATISFACTION_ONE
+    summary = e.get_power_summary()
+    assert summary["total_production_kw"] == 900
+    assert summary["total_consumption_kw"] == 75
 
-    # removing generator drops both networks to 0 -> falls back to lowest network_id
     assert e.remove_entity(7, 7)
     asm = e.get_entity_at(2, 2)
     assert asm is not None
@@ -320,14 +414,12 @@ def test_assembler_recipe_switch_and_buffer_limits():
     assert e.set_recipe(3, 2, "gear")
     assert e.insert_into_chest(1, 2, "iron-plate", 35)
 
-    # 60 ticks: 2 plates delivered, gear craft in progress
     e.tick(60)
     asm = e.get_entity_at(3, 2)
     assert asm is not None
     assert asm.progress > 0
     assert asm.output_dict() == {}
 
-    # clearing recipe resets progress and halts crafting
     assert e.set_recipe(3, 2, None)
     e.tick(20)
     asm = e.get_entity_at(3, 2)
@@ -335,7 +427,6 @@ def test_assembler_recipe_switch_and_buffer_limits():
     assert asm.recipe_id is None
     assert asm.progress == 0
 
-    # re-enabling recipe fills output (10 gears = 20 plates) and input (10 plates), leaving 5 in chest
     assert e.set_recipe(3, 2, "gear")
     e.tick(1300)
     e.validate_state()
@@ -343,6 +434,6 @@ def test_assembler_recipe_switch_and_buffer_limits():
     asm = e.get_entity_at(3, 2)
     chest = e.get_entity_at(1, 2)
     assert asm is not None and chest is not None
-    assert asm.output_dict() == {"gear": ASSEMBLER_OUTPUT_LIMIT}
-    assert asm.input_dict() == {"iron-plate": ASSEMBLER_INPUT_LIMIT}
+    assert asm.output_dict() == {"gear": ASSEMBLER_OUTPUT_TOTAL_LIMIT}
+    assert asm.input_dict() == {"iron-plate": ASSEMBLER_INPUT_LIMIT_PER_ITEM}
     assert chest.inventory_dict() == {"iron-plate": 5}
