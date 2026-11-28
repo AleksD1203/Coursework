@@ -1,5 +1,5 @@
-from factory_engine import FactoryEngine
-from factory_engine.constants import LEFT_LANE, RIGHT_LANE, SAT_ONE
+from factory_engine import FactoryEngine, LaneSide
+from factory_engine.constants import SATISFACTION_ONE
 
 TICK_BUDGET_SEC = 0.0166
 
@@ -40,27 +40,24 @@ def _build_active_factory(cols: int, rows: int) -> FactoryEngine:
             assert e.place_entity("inserter", ox + 24, oy + 2, "E")
             assert e.place_entity("chest", ox + 25, oy + 2)
 
-            # seed items so all assemblers and belts are active immediately
-            assert e.drop_item_on_belt(ox + 3, oy + 2, "iron-ore", LEFT_LANE)
-            assert e.drop_item_on_belt(ox + 8, oy + 2, "iron-ore", RIGHT_LANE)
-            assert e.drop_item_on_belt(ox + 15, oy + 2, "iron-plate", LEFT_LANE)
-            assert e.drop_item_on_belt(ox + 16, oy + 2, "iron-plate", RIGHT_LANE)
+            assert e.drop_item_on_belt(ox + 3, oy + 2, "iron-ore", LaneSide.LEFT)
+            assert e.drop_item_on_belt(ox + 8, oy + 2, "iron-ore", LaneSide.RIGHT)
+            assert e.drop_item_on_belt(ox + 15, oy + 2, "iron-plate", LaneSide.LEFT)
+            assert e.drop_item_on_belt(ox + 16, oy + 2, "iron-plate", LaneSide.RIGHT)
 
     return e
 
 
 def test_benchmark_active_factory_2600_entities(benchmark):
-    # 10 * 10 cells * 26 entities = 2600 active entities
     e = _build_active_factory(cols=10, rows=10)
-    assert e.world.entity_count() == 2600
+    assert len(e._world.entities) == 2600
 
-    # warm up into steady-state production
     e.tick(250)
     e.validate_state()
 
     sample_asm = e.get_entity_at(11, 2)
     assert sample_asm is not None
-    assert sample_asm.satisfaction == SAT_ONE
+    assert sample_asm.satisfaction == SATISFACTION_ONE
 
     counts = e.count_all_items()
     assert counts.get("iron-ore", 0) > 0
@@ -78,7 +75,6 @@ def test_benchmark_dense_belt_loops_2500_items(benchmark):
     height = 50
     e = FactoryEngine(width, height)
 
-    # 25 closed loops of 100 belts each = 2500 belts
     for r in range(height // 2):
         y_top = r * 2
         y_bot = y_top + 1
@@ -92,10 +88,10 @@ def test_benchmark_dense_belt_loops_2500_items(benchmark):
 
     for y in range(height):
         for x in range(0, width, 2):
-            assert e.drop_item_on_belt(x, y, "iron-ore", LEFT_LANE)
-            assert e.drop_item_on_belt(x, y, "iron-plate", RIGHT_LANE)
+            assert e.drop_item_on_belt(x, y, "iron-ore", LaneSide.LEFT)
+            assert e.drop_item_on_belt(x, y, "iron-plate", LaneSide.RIGHT)
 
-    assert e.world.entity_count() == 2500
+    assert len(e._world.entities) == 2500
     assert sum(e.count_all_items().values()) == 2500
 
     e.tick(10)
@@ -109,7 +105,7 @@ def test_benchmark_dense_belt_loops_2500_items(benchmark):
 
 def test_benchmark_json_round_trip_520_entities(benchmark):
     e = _build_active_factory(cols=5, rows=4)
-    assert e.world.entity_count() == 520
+    assert len(e._world.entities) == 520
     e.tick(150)
 
     def round_trip() -> FactoryEngine:
@@ -117,6 +113,7 @@ def test_benchmark_json_round_trip_520_entities(benchmark):
 
     restored = benchmark.pedantic(round_trip, rounds=10, iterations=1, warmup_rounds=2)
     assert restored.to_json() == e.to_json()
+
 
 def test_benchmark_snapshot_2600_entities(benchmark):
     e = _build_active_factory(cols=10, rows=10)
@@ -134,8 +131,7 @@ def test_benchmark_topology_and_power_rebuild_2600_entities(benchmark):
     e.tick(10)
 
     def rebuild() -> None:
-        e.world.belts_dirty = True
-        e.world.power_dirty = True
+        e._world.topology_version += 1
         e._sync_systems()
 
     benchmark.pedantic(rebuild, rounds=20, iterations=1, warmup_rounds=3)
