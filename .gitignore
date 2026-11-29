@@ -11,3 +11,9 @@ dist/
 build/
 .vscode/
 .hypothesis/
+coverage.json
+.coverage
+.coverage.*
+htmlcov/
+.mutmut-cache
+mutants/

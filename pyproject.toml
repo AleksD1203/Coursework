@@ -16,6 +16,7 @@ dev = [
     "pytest-cov>=5.0",
     "hypothesis>=6.100",
     "pytest-benchmark>=4.0",
+    "mutmut>=3.8; sys_platform != 'win32'",
 ]
 
 [tool.setuptools.packages.find]
@@ -23,7 +24,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "-v --strict-markers"
 
 [tool.coverage.run]
@@ -32,3 +33,13 @@ source = ["factory_engine"]
 
 [tool.coverage.report]
 show_missing = true
+
+[tool.mutmut]
+source_paths = ["src/factory_engine/"]
+pytest_add_cli_args_test_selection = ["tests/"]
+pytest_add_cli_args = [
+    "--benchmark-disable",
+    "-p",
+    "no:cacheprovider",
+    "--hypothesis-seed=20261124",
+]
