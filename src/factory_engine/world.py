@@ -2,11 +2,12 @@ import bisect
 from typing import TypeVar
 
 from factory_engine.constants import (
-    Direction,
-    EntityType,
     MAX_WORLD_CELLS,
     MAX_WORLD_DIM,
+    Direction,
+    EntityType,
     Rect,
+    UndergroundMode,
     parse_entity_type,
     parse_rect,
     require_strict_int,
@@ -14,8 +15,11 @@ from factory_engine.constants import (
 )
 from factory_engine.entities import (
     Belt,
+    ConveyorTile,
     Deposit,
     Entity,
+    Splitter,
+    UndergroundBelt,
     create_entity,
 )
 
@@ -86,6 +90,24 @@ class World:
             return entity
         return None
 
+    def get_underground_at(self, x: int, y: int) -> UndergroundBelt | None:
+        entity = self.get_entity_at(x, y)
+        if isinstance(entity, UndergroundBelt):
+            return entity
+        return None
+
+    def get_conveyor_at(self, x: int, y: int) -> ConveyorTile | None:
+        entity = self.get_entity_at(x, y)
+        if isinstance(entity, ConveyorTile):
+            return entity
+        return None
+
+    def get_splitter_at(self, x: int, y: int) -> Splitter | None:
+        entity = self.get_entity_at(x, y)
+        if isinstance(entity, Splitter):
+            return entity
+        return None
+
     def can_place_rect(self, x: int, y: int, width: int, height: int) -> bool:
         if not self.rect_in_bounds(x, y, width, height):
             return False
@@ -121,8 +143,16 @@ class World:
         direction: str | Direction | None = None,
         *,
         tier: int = 1,
+        underground_mode: str | UndergroundMode | None = None,
     ) -> Entity | None:
-        entity = create_entity(entity_type, x, y, direction, tier=tier)
+        entity = create_entity(
+            entity_type,
+            x,
+            y,
+            direction,
+            tier=tier,
+            underground_mode=underground_mode,
+        )
         if not self.add_entity(entity):
             return None
         return entity
@@ -219,6 +249,16 @@ class World:
                 )
             typed.append(entity)
         return typed
+
+    def get_conveyors(self) -> list[ConveyorTile]:
+        belts = self.get_entities_of_class(EntityType.BELT, Belt)
+        undergrounds = self.get_entities_of_class(
+            EntityType.UNDERGROUND_BELT, UndergroundBelt
+        )
+        combined: list[ConveyorTile] = [*belts, *undergrounds]
+        if belts and undergrounds:
+            combined.sort(key=lambda item: item.sort_key())
+        return combined
 
     def get_all_entities(self) -> list[Entity]:
         if self._sorted_entities is None:

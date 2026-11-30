@@ -1,5 +1,6 @@
 import copy
 from dataclasses import FrozenInstanceError
+import json
 from pathlib import Path
 from typing import Any
 
@@ -70,11 +71,62 @@ def test_json_round_trip_schema_v2_and_determinism(tmp_path: Path):
 
     e2 = FactoryEngine.load(save_file)
     assert e2.to_json() == e1.to_json()
+    assert e2.snapshot() == e1.snapshot()
+    assert e2.count_all_items() == e1.count_all_items()
     e2.validate_state()
 
     e1.tick(300)
     e2.tick(300)
     assert e2.to_json() == e1.to_json()
+    assert e2.snapshot() == e1.snapshot()
+    e2.validate_state()
+
+
+def test_round_trip_preserves_pos_zero_and_single_item_buffers(tmp_path: Path):
+    """Kill persistence buffer/boundary mutants: pos=0, count=1 across chest, miner, and assembler."""
+    payload = {
+        "version": SAVE_FORMAT_VERSION,
+        "width": 10,
+        "height": 6,
+        "tick": 0,
+        "next_item_uid": 10,
+        "deposits": [{"x": 0, "y": 0, "item_type": "iron-ore", "amount": 1}],
+        "entities": [
+            {"type": "miner", "x": 0, "y": 0, "progress": 0, "output_buffer": {"iron-ore": 1}},
+            {
+                "type": "assembler",
+                "x": 3,
+                "y": 0,
+                "recipe_id": "iron-plate",
+                "progress": 0,
+                "input_buffer": {"iron-ore": 1},
+                "output_buffer": {"iron-plate": 1},
+            },
+            {"type": "chest", "x": 7, "y": 0, "inventory": {"gear": 1}},
+            {
+                "type": "belt",
+                "x": 0,
+                "y": 3,
+                "direction": "E",
+                "tier": 1,
+                "lanes": {
+                    "left": [
+                        {"uid": 1, "item_type": "iron-ore", "pos": 128},
+                        {"uid": 2, "item_type": "iron-ore", "pos": 0},
+                    ],
+                    "right": [{"uid": 3, "item_type": "iron-plate", "pos": 255}],
+                },
+            },
+        ],
+    }
+
+    e1 = FactoryEngine.from_dict(payload)
+    assert e1.count_all_items() == {"gear": 1, "iron-ore": 4, "iron-plate": 2}
+    save_file = tmp_path / "edge_counts.json"
+    e1.save(save_file)
+    e2 = FactoryEngine.load(save_file)
+    assert e2.snapshot() == e1.snapshot()
+    assert e2.count_all_items() == {"gear": 1, "iron-ore": 4, "iron-plate": 2}
     e2.validate_state()
 
 
@@ -89,6 +141,8 @@ def test_corrupted_saves_raise_persistence_error(
         FactoryEngine.from_json("[]")
     with pytest.raises(PersistenceError):
         FactoryEngine.from_json("[" * 2000 + "]" * 2000)
+    with pytest.raises(PersistenceError):
+        FactoryEngine.from_json("1" * 5000)
 
     bad_utf8 = tmp_path / "bad_utf8.json"
     bad_utf8.write_bytes(b"\xff\xfe\xfd")
@@ -164,6 +218,7 @@ def test_corrupted_saves_raise_persistence_error(
         {"next_item_uid": 0},
         {"deposits": [{"x": 99, "y": 0, "item_type": "iron-ore", "amount": 5}]},
         {"deposits": [{"x": 1, "y": 1, "item_type": "iron-ore", "amount": 0}]},
+        {"deposits": [{"x": 1, "y": 1, "item_type": 123, "amount": 5}]},
         {
             "deposits": [
                 {"x": 1, "y": 1, "item_type": "iron-ore", "amount": 5},
@@ -183,6 +238,21 @@ def test_corrupted_saves_raise_persistence_error(
         {
             "entities": [
                 {"type": "belt", "x": 0, "y": 0, "direction": "E", "tier": 1, "lanes": {"left": []}}
+            ]
+        },
+        {
+            "entities": [
+                {
+                    "type": "belt",
+                    "x": 0,
+                    "y": 0,
+                    "direction": "E",
+                    "tier": 1,
+                    "lanes": {
+                        "left": [{"uid": 1, "item_type": "iron-ore", "pos": "100"}],
+                        "right": [],
+                    },
+                }
             ]
         },
         {
@@ -252,6 +322,11 @@ def test_corrupted_saves_raise_persistence_error(
         },
         {
             "entities": [
+                {"type": "miner", "x": 0, "y": 0, "progress": 0, "output_buffer": {"iron-ore": "1"}}
+            ]
+        },
+        {
+            "entities": [
                 {
                     "type": "assembler",
                     "x": 0,
@@ -260,6 +335,32 @@ def test_corrupted_saves_raise_persistence_error(
                     "progress": 100,
                     "input_buffer": {},
                     "output_buffer": {},
+                }
+            ]
+        },
+        {
+            "entities": [
+                {
+                    "type": "assembler",
+                    "x": 0,
+                    "y": 0,
+                    "recipe_id": "gear",
+                    "progress": 0,
+                    "input_buffer": {"iron-plate": -1},
+                    "output_buffer": {},
+                }
+            ]
+        },
+        {
+            "entities": [
+                {
+                    "type": "assembler",
+                    "x": 0,
+                    "y": 0,
+                    "recipe_id": "gear",
+                    "progress": 0,
+                    "input_buffer": {},
+                    "output_buffer": {"gear": "2"},
                 }
             ]
         },
@@ -296,11 +397,23 @@ def test_corrupted_saves_raise_persistence_error(
         },
     ],
 )
-def test_invalid_save_payloads(patch: dict[str, Any]):
+def test_invalid_save_payloads(patch: dict[str, Any], tmp_path: Path):
+    # First prove the tick=0 base save itself loads cleanly so tick-0 bugs cannot mask failures.
+    base_engine = FactoryEngine.from_dict(_valid_base_payload())
+    assert base_engine.get_tick() == 0
+
     data = _valid_base_payload()
     data.update(patch)
+    raw = json.dumps(data)
+    save_file = tmp_path / "invalid.json"
+    save_file.write_text(raw, encoding="utf-8")
+
     with pytest.raises(PersistenceError):
         FactoryEngine.from_dict(data)
+    with pytest.raises(PersistenceError):
+        FactoryEngine.from_json(raw)
+    with pytest.raises(PersistenceError):
+        FactoryEngine.load(save_file)
 
 
 def test_missing_required_root_keys_rejected():
@@ -320,6 +433,7 @@ def test_atomic_save_fault_injection(tmp_path: Path):
 
     e_new = _build_sample_factory()
     e_new.tick(50)
+    expected_new_json = e_new.to_json()
 
     def fail_mid_write(path: Path, content: str) -> None:
         path.write_text(content[:25], encoding="utf-8")
@@ -332,14 +446,30 @@ def test_atomic_save_fault_injection(tmp_path: Path):
         save_world_to_file(e_new._world, save_file, write_fn=fail_mid_write)
     assert list(tmp_path.iterdir()) == [save_file]
     assert save_file.read_text(encoding="utf-8") == original_json
+    assert e_new.to_json() == expected_new_json
 
     with pytest.raises(PersistenceError):
         save_world_to_file(e_new._world, save_file, replace_fn=fail_replace)
     assert list(tmp_path.iterdir()) == [save_file]
     assert save_file.read_text(encoding="utf-8") == original_json
+    assert e_new.to_json() == expected_new_json
 
-    restored = FactoryEngine.load(save_file)
-    assert restored.get_tick() == e_good.get_tick()
+    # Real OS fault: attempting to replace an existing directory raises PersistenceError cleanly.
+    dir_target = tmp_path / "dir_target"
+    dir_target.mkdir()
+    with pytest.raises(PersistenceError):
+        e_new.save(dir_target)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_target", "world.json"]
+    assert e_new.to_json() == expected_new_json
+
+    # Old file still loads intact before retry, and retry succeeds cleanly.
+    restored_old = FactoryEngine.load(save_file)
+    assert restored_old.get_tick() == e_good.get_tick()
+
+    e_new.save(save_file)
+    restored_new = FactoryEngine.load(save_file)
+    assert restored_new.to_json() == expected_new_json
+    assert restored_new.snapshot() == e_new.snapshot()
 
 
 def test_save_load_preserves_inserter_mid_swing():
@@ -359,6 +489,7 @@ def test_save_load_preserves_inserter_mid_swing():
 
     e2 = FactoryEngine.from_json(e1.to_json())
     assert e2.to_json() == e1.to_json()
+    assert e2.snapshot() == e1.snapshot()
 
     e1.tick(40)
     e2.tick(40)
@@ -442,7 +573,14 @@ def test_view_queries_and_coord_guards():
         assert e.drop_item_on_belt(x, 3, "iron-plate", LaneSide.RIGHT)
 
     assert len(e.get_belt_items()) == 8
-    assert isinstance(e.get_power_summary(), dict)
+    assert e.get_entities(entity_type="belt") == e.get_entities()
+    assert e.get_entities(entity_type="chest") == ()
+    assert e.get_power_summary() == {
+        "network_count": 0,
+        "wire_count": 0,
+        "total_production_kw": 0,
+        "total_consumption_kw": 0,
+    }
 
     with pytest.raises(ValueError):
         belt_item_world_coords(0, 0, Direction.E, LaneSide.LEFT, MAX_POS + 1)

@@ -10,30 +10,85 @@ from factory_engine.constants import (
     MAX_SAVE_ENTITIES,
     MAX_WORLD_CELLS,
     MAX_WORLD_DIM,
+    MINER_TIME_TICKS,
     SAVE_FORMAT_VERSION,
+    EntityType,
     InserterState,
     LaneSide,
+    get_recipe,
     needs_direction,
     parse_entity_type,
+    parse_lane_side_name,
     require_strict_int,
     supports_tier,
+    ticks_to_progress,
     validate_item_name,
 )
 from factory_engine.entities import (
     Assembler,
-    Belt,
     BeltItem,
     Chest,
+    ConveyorTile,
     Deposit,
     Entity,
-    HeldItem,
     Inserter,
     Lane,
     Miner,
-    build_inserter_state,
+    Splitter,
+    UndergroundBelt,
     create_entity,
 )
+from factory_engine.inserters import HeldItem, build_inserter_state
 from factory_engine.world import World
+
+_MINER_NEEDED_PROGRESS = ticks_to_progress(MINER_TIME_TICKS)
+
+_ROOT_KEYS = frozenset(
+    ("version", "width", "height", "tick", "next_item_uid", "deposits", "entities")
+)
+_DEPOSIT_KEYS = frozenset(("x", "y", "item_type", "amount"))
+_BELT_ITEM_KEYS = frozenset(("uid", "item_type", "pos"))
+_ENTITY_KEYS: dict[EntityType, frozenset[str]] = {
+    EntityType.BELT: frozenset(("type", "x", "y", "direction", "tier", "lanes")),
+    EntityType.UNDERGROUND_BELT: frozenset(
+        ("type", "x", "y", "direction", "tier", "mode", "lanes")
+    ),
+    EntityType.SPLITTER: frozenset(
+        (
+            "type",
+            "x",
+            "y",
+            "direction",
+            "tier",
+            "priority_input",
+            "priority_output",
+            "filter_item",
+            "next_input_side",
+            "next_output_side",
+            "sides",
+        )
+    ),
+    EntityType.INSERTER: frozenset(
+        (
+            "type",
+            "x",
+            "y",
+            "direction",
+            "tier",
+            "state",
+            "held_item",
+            "held_uid",
+            "progress",
+        )
+    ),
+    EntityType.MINER: frozenset(("type", "x", "y", "progress", "output_buffer")),
+    EntityType.ASSEMBLER: frozenset(
+        ("type", "x", "y", "recipe_id", "progress", "input_buffer", "output_buffer")
+    ),
+    EntityType.CHEST: frozenset(("type", "x", "y", "inventory")),
+    EntityType.POLE: frozenset(("type", "x", "y")),
+    EntityType.GENERATOR: frozenset(("type", "x", "y")),
+}
 
 
 class PersistenceError(Exception):
@@ -44,6 +99,21 @@ def _require_key(mapping: dict[str, Any], key: str, context: str) -> Any:
     if key not in mapping:
         raise ValueError(f"Missing required key {key!r} in {context}")
     return mapping[key]
+
+
+def _require_exact_keys(
+    mapping: dict[str, Any], expected: frozenset[str], context: str
+) -> None:
+    actual = set(mapping.keys())
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing {missing}")
+        if extra:
+            parts.append(f"unexpected {extra}")
+        raise ValueError(f"Invalid keys in {context}: {', '.join(parts)}")
 
 
 def _require_dict(value: Any, name: str) -> dict[str, Any]:
@@ -69,15 +139,23 @@ def _serialize_lane(lane: Lane) -> list[dict[str, Any]]:
     ]
 
 
+def _serialize_lane_pair(lanes: tuple[Lane, Lane]) -> dict[str, Any]:
+    return {
+        LaneSide.LEFT.json_key: _serialize_lane(lanes[LaneSide.LEFT.index]),
+        LaneSide.RIGHT.json_key: _serialize_lane(lanes[LaneSide.RIGHT.index]),
+    }
+
+
 def _deserialize_lane(raw: Any, name: str, seen_uids: set[int]) -> Lane:
     raw_items = _require_list(raw, name)
     items: list[BeltItem] = []
     for i, entry in enumerate(raw_items):
         ctx = f"{name}[{i}]"
         item_data = _require_dict(entry, ctx)
-        uid = require_strict_int(_require_key(item_data, "uid", ctx), f"{ctx}.uid")
-        item_type = validate_item_name(_require_key(item_data, "item_type", ctx))
-        pos = require_strict_int(_require_key(item_data, "pos", ctx), f"{ctx}.pos")
+        _require_exact_keys(item_data, _BELT_ITEM_KEYS, ctx)
+        uid = require_strict_int(item_data["uid"], f"{ctx}.uid")
+        item_type = validate_item_name(item_data["item_type"])
+        pos = require_strict_int(item_data["pos"], f"{ctx}.pos")
 
         if uid in seen_uids:
             raise ValueError(f"Duplicate item uid in save: {uid}")
@@ -86,6 +164,21 @@ def _deserialize_lane(raw: Any, name: str, seen_uids: set[int]) -> Lane:
         items.append(belt_item)
 
     return Lane(items)
+
+
+def _deserialize_lane_pair(
+    raw: Any, name: str, seen_uids: set[int]
+) -> tuple[Lane, Lane]:
+    lanes_raw = _require_dict(raw, name)
+    expected_keys = frozenset((LaneSide.LEFT.json_key, LaneSide.RIGHT.json_key))
+    _require_exact_keys(lanes_raw, expected_keys, name)
+    left_lane = _deserialize_lane(
+        lanes_raw[LaneSide.LEFT.json_key], f"{name}.left", seen_uids
+    )
+    right_lane = _deserialize_lane(
+        lanes_raw[LaneSide.RIGHT.json_key], f"{name}.right", seen_uids
+    )
+    return (left_lane, right_lane)
 
 
 def _serialize_entity(entity: Entity) -> dict[str, Any]:
@@ -99,10 +192,31 @@ def _serialize_entity(entity: Entity) -> dict[str, Any]:
     if supports_tier(entity.entity_type):
         data["tier"] = entity.tier
 
-    if isinstance(entity, Belt):
-        data["lanes"] = {
-            LaneSide.LEFT.json_key: _serialize_lane(entity.lanes[LaneSide.LEFT.index]),
-            LaneSide.RIGHT.json_key: _serialize_lane(entity.lanes[LaneSide.RIGHT.index]),
+    if isinstance(entity, ConveyorTile):
+        if isinstance(entity, UndergroundBelt):
+            data["mode"] = entity.mode.value
+        data["lanes"] = _serialize_lane_pair(entity.lanes)
+    elif isinstance(entity, Splitter):
+        data["priority_input"] = (
+            entity.priority_input.json_key
+            if entity.priority_input is not None
+            else None
+        )
+        data["priority_output"] = (
+            entity.priority_output.json_key
+            if entity.priority_output is not None
+            else None
+        )
+        data["filter_item"] = entity.filter_item
+        data["next_input_side"] = entity.next_input_side.json_key
+        data["next_output_side"] = entity.next_output_side.json_key
+        data["sides"] = {
+            LaneSide.LEFT.json_key: _serialize_lane_pair(
+                entity.sides[LaneSide.LEFT.index]
+            ),
+            LaneSide.RIGHT.json_key: _serialize_lane_pair(
+                entity.sides[LaneSide.RIGHT.index]
+            ),
         }
     elif isinstance(entity, Inserter):
         data["state"] = entity.state.value
@@ -126,38 +240,62 @@ def _serialize_entity(entity: Entity) -> dict[str, Any]:
 def _deserialize_entity(raw: Any, seen_uids: set[int]) -> Entity:
     data = _require_dict(raw, "entity")
     entity_type = parse_entity_type(_require_key(data, "type", "entity"))
-    x = require_strict_int(_require_key(data, "x", "entity"), "entity.x")
-    y = require_strict_int(_require_key(data, "y", "entity"), "entity.y")
-    direction = (
-        _require_key(data, "direction", "entity")
-        if needs_direction(entity_type)
-        else data.get("direction")
-    )
+    _require_exact_keys(data, _ENTITY_KEYS[entity_type], entity_type.value)
+
+    x = require_strict_int(data["x"], "entity.x")
+    y = require_strict_int(data["y"], "entity.y")
+    direction = data["direction"] if needs_direction(entity_type) else None
     tier = (
-        require_strict_int(_require_key(data, "tier", "entity"), "entity.tier")
+        require_strict_int(data["tier"], "entity.tier")
         if supports_tier(entity_type)
-        else data.get("tier", 1)
+        else 1
+    )
+    underground_mode = (
+        data["mode"] if entity_type is EntityType.UNDERGROUND_BELT else None
     )
 
-    entity = create_entity(entity_type, x, y, direction, tier=tier)
+    entity = create_entity(
+        entity_type,
+        x,
+        y,
+        direction,
+        tier=tier,
+        underground_mode=underground_mode,
+    )
 
-    if isinstance(entity, Belt):
-        lanes_raw = _require_dict(_require_key(data, "lanes", "belt"), "belt.lanes")
-        expected_keys = {LaneSide.LEFT.json_key, LaneSide.RIGHT.json_key}
-        if set(lanes_raw.keys()) != expected_keys:
-            raise ValueError(
-                f"Belt lanes must have exact keys {sorted(expected_keys)}, got {sorted(lanes_raw.keys())}"
-            )
-        left_lane = _deserialize_lane(
-            lanes_raw[LaneSide.LEFT.json_key], "belt.lanes.left", seen_uids
+    if isinstance(entity, ConveyorTile):
+        ctx = entity.entity_type.value
+        entity.lanes = _deserialize_lane_pair(
+            data["lanes"], f"{ctx}.lanes", seen_uids
         )
-        right_lane = _deserialize_lane(
-            lanes_raw[LaneSide.RIGHT.json_key], "belt.lanes.right", seen_uids
+
+    elif isinstance(entity, Splitter):
+        raw_pin = data["priority_input"]
+        raw_pout = data["priority_output"]
+        raw_filter = data["filter_item"]
+        pin = parse_lane_side_name(raw_pin) if raw_pin is not None else None
+        pout = parse_lane_side_name(raw_pout) if raw_pout is not None else None
+        flt = validate_item_name(raw_filter) if raw_filter is not None else None
+        entity.configure(
+            priority_input=pin,
+            priority_output=pout,
+            filter_item=flt,
         )
-        entity.lanes = (left_lane, right_lane)
+        entity.next_input_side = parse_lane_side_name(data["next_input_side"])
+        entity.next_output_side = parse_lane_side_name(data["next_output_side"])
+        sides_raw = _require_dict(data["sides"], "splitter.sides")
+        expected_sides = frozenset((LaneSide.LEFT.json_key, LaneSide.RIGHT.json_key))
+        _require_exact_keys(sides_raw, expected_sides, "splitter.sides")
+        left_side = _deserialize_lane_pair(
+            sides_raw[LaneSide.LEFT.json_key], "splitter.sides.left", seen_uids
+        )
+        right_side = _deserialize_lane_pair(
+            sides_raw[LaneSide.RIGHT.json_key], "splitter.sides.right", seen_uids
+        )
+        entity.sides = (left_side, right_side)
 
     elif isinstance(entity, Inserter):
-        state_raw = _require_key(data, "state", "inserter")
+        state_raw = data["state"]
         if not isinstance(state_raw, str):
             raise ValueError(f"Expected string for inserter.state, got {state_raw!r}")
         try:
@@ -165,8 +303,8 @@ def _deserialize_entity(raw: Any, seen_uids: set[int]) -> Entity:
         except ValueError as exc:
             raise ValueError(f"Unknown inserter state: {state_raw!r}") from exc
 
-        held_item = _require_key(data, "held_item", "inserter")
-        held_uid = _require_key(data, "held_uid", "inserter")
+        held_item = data["held_item"]
+        held_uid = data["held_uid"]
         if held_item is None and held_uid is None:
             held: HeldItem | None = None
         elif held_item is not None and held_uid is not None:
@@ -176,50 +314,60 @@ def _deserialize_entity(raw: Any, seen_uids: set[int]) -> Entity:
             held = HeldItem(uid=uid, item_type=validate_item_name(held_item))
             seen_uids.add(uid)
         else:
-            raise ValueError("Inserter held_item and held_uid must both be set or both be null")
+            raise ValueError(
+                "Inserter held_item and held_uid must both be set or both be null"
+            )
 
-        progress = require_strict_int(
-            _require_key(data, "progress", "inserter"), "inserter.progress"
-        )
+        progress = require_strict_int(data["progress"], "inserter.progress")
+        max_swing_progress = ticks_to_progress(entity.swing_ticks)
+        if progress >= max_swing_progress:
+            raise ValueError(
+                f"Inserter progress {progress} must be < {max_swing_progress}"
+            )
         entity.fsm_state = build_inserter_state(state_label, held, progress)
 
     elif isinstance(entity, Miner):
-        progress = require_strict_int(
-            _require_key(data, "progress", "miner"), "miner.progress"
-        )
-        if progress < 0:
-            raise ValueError(f"Negative miner progress: {progress}")
+        progress = require_strict_int(data["progress"], "miner.progress")
+        if progress < 0 or progress >= _MINER_NEEDED_PROGRESS:
+            raise ValueError(
+                f"Miner progress {progress} out of range 0..{_MINER_NEEDED_PROGRESS - 1}"
+            )
         entity.progress = progress
         entity.output_buffer.load_counts(
-            _require_dict(_require_key(data, "output_buffer", "miner"), "miner.output_buffer")
+            _require_dict(data["output_buffer"], "miner.output_buffer")
         )
 
     elif isinstance(entity, Assembler):
-        recipe_id = _require_key(data, "recipe_id", "assembler")
+        recipe_id = data["recipe_id"]
         if recipe_id is not None:
             if not isinstance(recipe_id, str):
-                raise ValueError(f"Expected string or null for assembler.recipe_id: {recipe_id!r}")
+                raise ValueError(
+                    f"Expected string or null for assembler.recipe_id: {recipe_id!r}"
+                )
             entity.set_recipe(recipe_id)
-        progress = require_strict_int(
-            _require_key(data, "progress", "assembler"), "assembler.progress"
-        )
+        progress = require_strict_int(data["progress"], "assembler.progress")
         if progress < 0:
             raise ValueError(f"Negative assembler progress: {progress}")
-        if recipe_id is None and progress != 0:
-            raise ValueError("Assembler without recipe cannot have non-zero progress")
+        if recipe_id is None:
+            if progress != 0:
+                raise ValueError("Assembler without recipe cannot have non-zero progress")
+        else:
+            needed = get_recipe(recipe_id).total_progress()
+            if progress >= needed:
+                raise ValueError(
+                    f"Assembler progress {progress} must be < {needed} for recipe {recipe_id!r}"
+                )
         entity.progress = progress
         entity.input_buffer.load_counts(
-            _require_dict(_require_key(data, "input_buffer", "assembler"), "assembler.input_buffer")
+            _require_dict(data["input_buffer"], "assembler.input_buffer")
         )
         entity.output_buffer.load_counts(
-            _require_dict(
-                _require_key(data, "output_buffer", "assembler"), "assembler.output_buffer"
-            )
+            _require_dict(data["output_buffer"], "assembler.output_buffer")
         )
 
     elif isinstance(entity, Chest):
         entity.inventory.load_counts(
-            _require_dict(_require_key(data, "inventory", "chest"), "chest.inventory")
+            _require_dict(data["inventory"], "chest.inventory")
         )
 
     return entity
@@ -249,35 +397,40 @@ def world_to_dict(world: World) -> dict[str, Any]:
 
 def _parse_world_dict(data: Any) -> World:
     root = _require_dict(data, "save root")
+    _require_exact_keys(root, _ROOT_KEYS, "save root")
 
-    version = require_strict_int(_require_key(root, "version", "save root"), "version")
+    version = require_strict_int(root["version"], "version")
     if version != SAVE_FORMAT_VERSION:
         raise ValueError(
             f"Unsupported save version {version} (expected {SAVE_FORMAT_VERSION})"
         )
 
-    width = require_strict_int(_require_key(root, "width", "save root"), "width")
-    height = require_strict_int(_require_key(root, "height", "save root"), "height")
-    tick = require_strict_int(_require_key(root, "tick", "save root"), "tick")
-    next_item_uid = require_strict_int(
-        _require_key(root, "next_item_uid", "save root"), "next_item_uid"
-    )
+    width = require_strict_int(root["width"], "width")
+    height = require_strict_int(root["height"], "height")
+    tick = require_strict_int(root["tick"], "tick")
+    next_item_uid = require_strict_int(root["next_item_uid"], "next_item_uid")
 
     if width <= 0 or height <= 0 or width > MAX_WORLD_DIM or height > MAX_WORLD_DIM:
-        raise ValueError(f"World dimensions out of allowed range 1..{MAX_WORLD_DIM}: {width}x{height}")
+        raise ValueError(
+            f"World dimensions out of allowed range 1..{MAX_WORLD_DIM}: {width}x{height}"
+        )
     if width * height > MAX_WORLD_CELLS:
-        raise ValueError(f"World cell count {width * height} exceeds limit {MAX_WORLD_CELLS}")
+        raise ValueError(
+            f"World cell count {width * height} exceeds limit {MAX_WORLD_CELLS}"
+        )
     if tick < 0:
         raise ValueError(f"Tick cannot be negative: {tick}")
     if next_item_uid <= 0:
         raise ValueError(f"next_item_uid must be positive: {next_item_uid}")
 
-    deposits_raw = _require_list(_require_key(root, "deposits", "save root"), "deposits")
-    entities_raw = _require_list(_require_key(root, "entities", "save root"), "entities")
+    deposits_raw = _require_list(root["deposits"], "deposits")
+    entities_raw = _require_list(root["entities"], "entities")
     if len(deposits_raw) > width * height:
         raise ValueError(f"Too many deposits in save: {len(deposits_raw)}")
     if len(entities_raw) > MAX_SAVE_ENTITIES:
-        raise ValueError(f"Entity count {len(entities_raw)} exceeds limit {MAX_SAVE_ENTITIES}")
+        raise ValueError(
+            f"Entity count {len(entities_raw)} exceeds limit {MAX_SAVE_ENTITIES}"
+        )
 
     world = World(width, height)
     world.tick = tick
@@ -286,17 +439,20 @@ def _parse_world_dict(data: Any) -> World:
     for i, entry in enumerate(deposits_raw):
         ctx = f"deposits[{i}]"
         dep_data = _require_dict(entry, ctx)
-        dx = require_strict_int(_require_key(dep_data, "x", ctx), f"{ctx}.x")
-        dy = require_strict_int(_require_key(dep_data, "y", ctx), f"{ctx}.y")
-        item_type = validate_item_name(_require_key(dep_data, "item_type", ctx))
-        amount = require_strict_int(_require_key(dep_data, "amount", ctx), f"{ctx}.amount")
+        _require_exact_keys(dep_data, _DEPOSIT_KEYS, ctx)
+        dx = require_strict_int(dep_data["x"], f"{ctx}.x")
+        dy = require_strict_int(dep_data["y"], f"{ctx}.y")
+        item_type = validate_item_name(dep_data["item_type"])
+        amount = require_strict_int(dep_data["amount"], f"{ctx}.amount")
 
         if not world.in_bounds(dx, dy):
             raise ValueError(f"Deposit out of bounds: {(dx, dy)}")
         if (dx, dy) in world.deposits:
             raise ValueError(f"Duplicate deposit at {(dx, dy)}")
 
-        world.deposits[(dx, dy)] = Deposit(x=dx, y=dy, item_type=item_type, amount=amount)
+        world.deposits[(dx, dy)] = Deposit(
+            x=dx, y=dy, item_type=item_type, amount=amount
+        )
 
     seen_uids: set[int] = set()
     for entry in entities_raw:
@@ -320,7 +476,7 @@ def _parse_world_dict(data: Any) -> World:
 def world_from_dict(data: Any) -> World:
     try:
         return _parse_world_dict(data)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise PersistenceError(f"Schema validation failed: {exc}") from exc
 
 
@@ -331,8 +487,13 @@ def world_to_json(world: World) -> str:
 def world_from_json(raw_json: str) -> World:
     if not isinstance(raw_json, str):
         raise PersistenceError(f"Expected JSON string, got {type(raw_json).__name__}")
-    if len(raw_json) > MAX_SAVE_BYTES:
-        raise PersistenceError(f"Save payload exceeds maximum size of {MAX_SAVE_BYTES} bytes")
+    if (
+        len(raw_json) > MAX_SAVE_BYTES
+        or len(raw_json.encode("utf-8")) > MAX_SAVE_BYTES
+    ):
+        raise PersistenceError(
+            f"Save payload exceeds maximum size of {MAX_SAVE_BYTES} bytes"
+        )
     try:
         parsed = json.loads(raw_json)
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
@@ -358,7 +519,11 @@ def save_world_to_file(
     write_fn: Callable[[Path, str], None] = _write_text_fsync,
     replace_fn: Callable[[Path, Path], None] = _replace_file,
 ) -> None:
-    file_path = Path(path)
+    try:
+        file_path = Path(path)
+    except (TypeError, ValueError) as exc:
+        raise PersistenceError(f"Invalid save path {path!r}: {exc}") from exc
+
     payload = world_to_json(world)
     tmp_path: Path | None = None
     try:
@@ -371,29 +536,44 @@ def save_world_to_file(
         tmp_path = Path(tmp_name)
         write_fn(tmp_path, payload)
         replace_fn(tmp_path, file_path)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         if tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
         raise PersistenceError(f"Failed to save world to {file_path}: {exc}") from exc
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def load_world_from_file(path: str | Path) -> World:
-    file_path = Path(path)
+    try:
+        file_path = Path(path)
+    except (TypeError, ValueError) as exc:
+        raise PersistenceError(f"Invalid save path {path!r}: {exc}") from exc
+
     try:
         with file_path.open("rb") as handle:
             raw_bytes = handle.read(MAX_SAVE_BYTES + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise PersistenceError(f"Failed to read save file {file_path}: {exc}") from exc
 
     if len(raw_bytes) > MAX_SAVE_BYTES:
-        raise PersistenceError(f"Save file exceeds maximum size of {MAX_SAVE_BYTES} bytes")
+        raise PersistenceError(
+            f"Save file exceeds maximum size of {MAX_SAVE_BYTES} bytes"
+        )
 
     try:
         raw_json = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise PersistenceError(f"Invalid UTF-8 in save file {file_path}: {exc}") from exc
+        raise PersistenceError(
+            f"Invalid UTF-8 in save file {file_path}: {exc}"
+        ) from exc
 
     return world_from_json(raw_json)

@@ -1,6 +1,7 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from factory_engine.buffers import ItemBuffer
 from factory_engine.constants import (
     ASSEMBLER_INPUT_LIMIT_PER_ITEM,
     ASSEMBLER_OUTPUT_TOTAL_LIMIT,
@@ -16,6 +17,7 @@ from factory_engine.constants import (
     InserterState,
     LaneSide,
     Recipe,
+    UndergroundMode,
     get_belt_speed,
     get_entity_size,
     get_inserter_swing_ticks,
@@ -26,131 +28,13 @@ from factory_engine.constants import (
     parse_direction,
     parse_entity_type,
     parse_lane_side,
+    parse_underground_mode,
     require_strict_int,
     supports_tier,
     validate_item_name,
     validate_tier,
 )
-
-
-class ItemBuffer:
-    """Encapsulated item counter with capacity enforcement and no zero entries."""
-
-    def __init__(
-        self,
-        *,
-        max_total: int | None = None,
-        max_per_item: int | None = None,
-    ) -> None:
-        self._counts: dict[str, int] = {}
-        self._max_total: int | None = max_total
-        self._max_per_item: int | None = max_per_item
-
-    def total(self) -> int:
-        return sum(self._counts.values())
-
-    def is_empty(self) -> bool:
-        return not self._counts
-
-    def get(self, item_type: str) -> int:
-        return self._counts.get(item_type, 0)
-
-    def can_add(self, item_type: str, count: int = 1) -> bool:
-        if self._max_total is not None and self.total() + count > self._max_total:
-            return False
-        if (
-            self._max_per_item is not None
-            and self._counts.get(item_type, 0) + count > self._max_per_item
-        ):
-            return False
-        return True
-
-    def add(self, item_type: str, count: int = 1) -> bool:
-        name = validate_item_name(item_type)
-        amount = require_strict_int(count, "count")
-        if amount <= 0:
-            raise ValueError(f"Count must be positive, got {amount}")
-        if not self.can_add(name, amount):
-            return False
-        self._counts[name] = self._counts.get(name, 0) + amount
-        return True
-
-    def take_matching(
-        self, predicate: Callable[[str], bool] | None = None
-    ) -> str | None:
-        for item_type in sorted(self._counts):
-            if predicate is None or predicate(item_type):
-                remaining = self._counts[item_type] - 1
-                if remaining == 0:
-                    del self._counts[item_type]
-                else:
-                    self._counts[item_type] = remaining
-                return item_type
-        return None
-
-    def has_all(self, requirements: Mapping[str, int]) -> bool:
-        return all(
-            self._counts.get(item_type, 0) >= needed
-            for item_type, needed in requirements.items()
-        )
-
-    def consume_many(self, requirements: Mapping[str, int]) -> None:
-        if not self.has_all(requirements):
-            raise ValueError("Insufficient items in buffer to consume recipe inputs")
-        for item_type, needed in requirements.items():
-            remaining = self._counts[item_type] - needed
-            if remaining == 0:
-                del self._counts[item_type]
-            else:
-                self._counts[item_type] = remaining
-
-    def items_sorted(self) -> tuple[tuple[str, int], ...]:
-        if not self._counts:
-            return ()
-        if len(self._counts) == 1:
-            return tuple(self._counts.items())
-        return tuple(sorted(self._counts.items()))
-
-    def as_dict(self) -> dict[str, int]:
-        return dict(sorted(self._counts.items()))
-
-    def load_counts(self, counts: Mapping[str, int]) -> None:
-        loaded: dict[str, int] = {}
-        running_total = 0
-        for raw_name, raw_count in counts.items():
-            name = validate_item_name(raw_name)
-            amount = require_strict_int(raw_count, f"buffer[{name!r}]")
-            if amount <= 0:
-                raise ValueError(f"Buffer count for {name!r} must be positive: {amount}")
-            if self._max_per_item is not None and amount > self._max_per_item:
-                raise ValueError(
-                    f"Buffer count for {name!r} exceeds per-item limit {self._max_per_item}: {amount}"
-                )
-            running_total += amount
-            loaded[name] = amount
-
-        if self._max_total is not None and running_total > self._max_total:
-            raise ValueError(
-                f"Buffer total {running_total} exceeds limit {self._max_total}"
-            )
-        self._counts = loaded
-
-    def validate(self) -> None:
-        running_total = 0
-        for name, amount in self._counts.items():
-            validate_item_name(name)
-            require_strict_int(amount, f"buffer[{name!r}]")
-            if amount <= 0:
-                raise ValueError(f"Non-positive count in buffer for {name!r}: {amount}")
-            if self._max_per_item is not None and amount > self._max_per_item:
-                raise ValueError(
-                    f"Per-item limit exceeded for {name!r}: {amount} > {self._max_per_item}"
-                )
-            running_total += amount
-        if self._max_total is not None and running_total > self._max_total:
-            raise ValueError(
-                f"Total buffer limit exceeded: {running_total} > {self._max_total}"
-            )
+from factory_engine.inserters import HeldItem, IdleState, InserterFSMState
 
 
 @dataclass
@@ -198,8 +82,6 @@ class BeltItem:
             raise ValueError(f"Item pos out of range 0..{MAX_POS}: {pos}")
 
     def _with_pos(self, new_pos: int) -> "BeltItem":
-        if new_pos == self.pos:
-            return self
         if new_pos < 0 or new_pos > MAX_POS:
             raise ValueError(f"Item pos out of range 0..{MAX_POS}: {new_pos}")
         clone = object.__new__(BeltItem)
@@ -222,7 +104,7 @@ def _validate_sorted_lane_items(items: Sequence[BeltItem]) -> None:
 
 
 class Lane:
-    """Encapsulated belt lane that maintains descending order and spacing >= ITEM_SPACING."""
+    """Encapsulated belt lane that keeps descending pos order and spacing >= ITEM_SPACING."""
 
     def __init__(self, items: Sequence[BeltItem] | None = None) -> None:
         self._items: list[BeltItem] = []
@@ -234,9 +116,6 @@ class Lane:
     @property
     def items(self) -> tuple[BeltItem, ...]:
         return tuple(self._items)
-
-    def is_empty(self) -> bool:
-        return not self._items
 
     def count(self) -> int:
         return len(self._items)
@@ -267,13 +146,6 @@ class Lane:
             _validate_sorted_lane_items(new_items)
         self._items = new_items
 
-    def append_back_items(self, items: Sequence[BeltItem]) -> None:
-        if not items:
-            return
-        combined = [*self._items, *items]
-        _validate_sorted_lane_items(combined)
-        self._items = combined
-
     def take_front_item(self) -> BeltItem | None:
         if not self._items:
             return None
@@ -284,127 +156,39 @@ class Lane:
 
 
 @dataclass(frozen=True, slots=True)
-class HeldItem:
-    """Single item held in an inserter's hand (name and uid always coupled)."""
-
-    uid: int
-    item_type: str
-
-    def __post_init__(self) -> None:
-        uid = require_strict_int(self.uid, "held_item.uid")
-        if uid <= 0:
-            raise ValueError(f"HeldItem uid must be positive: {uid}")
-        validate_item_name(self.item_type)
-
-
-@dataclass(frozen=True, slots=True)
-class IdleState:
-    @property
-    def label(self) -> InserterState:
-        return InserterState.IDLE
-
-    @property
-    def held(self) -> HeldItem | None:
-        return None
-
-    @property
-    def progress(self) -> int:
-        return 0
-
-
-@dataclass(frozen=True, slots=True)
-class SwingingToDropState:
-    held: HeldItem
-    progress: int = 0
-
-    def __post_init__(self) -> None:
-        prog = require_strict_int(self.progress, "inserter.progress")
-        if prog < 0:
-            raise ValueError(f"Inserter progress cannot be negative: {prog}")
-
-    @property
-    def label(self) -> InserterState:
-        return InserterState.SWING_TO_DROP
-
-
-@dataclass(frozen=True, slots=True)
-class WaitingDropState:
-    held: HeldItem
-
-    @property
-    def label(self) -> InserterState:
-        return InserterState.WAIT_DROP
-
-    @property
-    def progress(self) -> int:
-        return 0
-
-
-@dataclass(frozen=True, slots=True)
-class SwingingBackState:
-    progress: int = 0
-
-    def __post_init__(self) -> None:
-        prog = require_strict_int(self.progress, "inserter.progress")
-        if prog < 0:
-            raise ValueError(f"Inserter progress cannot be negative: {prog}")
-
-    @property
-    def label(self) -> InserterState:
-        return InserterState.SWING_BACK
-
-    @property
-    def held(self) -> HeldItem | None:
-        return None
-
-
-InserterFSMState = (
-    IdleState | SwingingToDropState | WaitingDropState | SwingingBackState
-)
-
-
-def build_inserter_state(
-    label: InserterState,
-    held: HeldItem | None,
-    progress: int,
-) -> InserterFSMState:
-    prog = require_strict_int(progress, "inserter.progress")
-    if label is InserterState.IDLE:
-        if held is not None or prog != 0:
-            raise ValueError("IDLE inserter must have no held item and progress == 0")
-        return IdleState()
-    if label is InserterState.SWING_TO_DROP:
-        if held is None:
-            raise ValueError("SWING_TO_DROP inserter must hold an item")
-        return SwingingToDropState(held=held, progress=prog)
-    if label is InserterState.WAIT_DROP:
-        if held is None or prog != 0:
-            raise ValueError("WAIT_DROP inserter must hold an item and have progress == 0")
-        return WaitingDropState(held=held)
-    if label is InserterState.SWING_BACK:
-        if held is not None:
-            raise ValueError("SWING_BACK inserter cannot hold an item")
-        return SwingingBackState(progress=prog)
-    raise ValueError(f"Unknown inserter state: {label!r}")
-
-
-@dataclass(frozen=True, slots=True)
 class DeadEndLink:
     pass
 
 
 @dataclass(frozen=True, slots=True)
 class StraightLink:
-    target: "Belt"
+    target: "ConveyorTile"
 
 
 @dataclass(frozen=True, slots=True)
 class SideLoadLink:
-    target: "Belt"
+    target: "ConveyorTile"
     target_side: LaneSide
 
 
-BeltLink = DeadEndLink | StraightLink | SideLoadLink
+@dataclass(frozen=True, slots=True)
+class UndergroundLink:
+    target: "UndergroundBelt"
+
+
+@dataclass(frozen=True, slots=True)
+class SplitterInputLink:
+    target: "Splitter"
+    side: LaneSide
+
+
+BeltLink = (
+    DeadEndLink
+    | StraightLink
+    | SideLoadLink
+    | UndergroundLink
+    | SplitterInputLink
+)
 
 
 class Entity:
@@ -467,11 +251,19 @@ class DirectionalEntity(Entity):
         return self._direction
 
 
-class Belt(DirectionalEntity):
+class ConveyorTile(DirectionalEntity):
+    """Shared 1x1 two-lane conveyor tile for belts and underground belts."""
+
     def __init__(
-        self, x: int, y: int, direction: Direction, *, tier: int = 1
+        self,
+        entity_type: EntityType,
+        x: int,
+        y: int,
+        direction: Direction,
+        *,
+        tier: int = 1,
     ) -> None:
-        super().__init__(EntityType.BELT, x, y, direction, tier=tier)
+        super().__init__(entity_type, x, y, direction, tier=tier)
         self.lanes: tuple[Lane, Lane] = (Lane(), Lane())
         self.link: BeltLink = DeadEndLink()
 
@@ -486,9 +278,6 @@ class Belt(DirectionalEntity):
     def next_cell(self) -> tuple[int, int]:
         dx, dy = self.direction.delta()
         return (self.x + dx, self.y + dy)
-
-    def item_count(self) -> int:
-        return self.lanes[0].count() + self.lanes[1].count()
 
     def can_drop_item(
         self, lane_side: LaneSide = LaneSide.RIGHT, pos: int = DROP_POS
@@ -512,6 +301,139 @@ class Belt(DirectionalEntity):
         self, predicate: Callable[[str], bool] | None = None
     ) -> BeltItem | None:
         for lane in self.lanes:
+            front = lane.front_item()
+            if front is not None and (predicate is None or predicate(front.item_type)):
+                return lane.take_front_item()
+        return None
+
+
+class Belt(ConveyorTile):
+    def __init__(
+        self, x: int, y: int, direction: Direction, *, tier: int = 1
+    ) -> None:
+        super().__init__(EntityType.BELT, x, y, direction, tier=tier)
+
+
+class UndergroundBelt(ConveyorTile):
+    def __init__(
+        self,
+        x: int,
+        y: int,
+        direction: Direction,
+        mode: UndergroundMode,
+        *,
+        tier: int = 1,
+    ) -> None:
+        super().__init__(EntityType.UNDERGROUND_BELT, x, y, direction, tier=tier)
+        self._mode: UndergroundMode = parse_underground_mode(mode)
+
+    @property
+    def mode(self) -> UndergroundMode:
+        return self._mode
+
+
+class Splitter(DirectionalEntity):
+    """2x1 (N/S) or 1x2 (E/W) conveyor splitter with optional priorities and item filter."""
+
+    def __init__(
+        self, x: int, y: int, direction: Direction, *, tier: int = 1
+    ) -> None:
+        super().__init__(EntityType.SPLITTER, x, y, direction, tier=tier)
+        lx, ly = direction.turn_left().delta()
+        left_cell = (self.x + (1 if lx > 0 else 0), self.y + (1 if ly > 0 else 0))
+        right_cell = (self.x + (1 if lx < 0 else 0), self.y + (1 if ly < 0 else 0))
+        self._side_cells: tuple[tuple[int, int], tuple[int, int]] = (
+            left_cell,
+            right_cell,
+        )
+        self.sides: tuple[tuple[Lane, Lane], tuple[Lane, Lane]] = (
+            (Lane(), Lane()),
+            (Lane(), Lane()),
+        )
+        self.output_links: tuple[BeltLink, BeltLink] = (DeadEndLink(), DeadEndLink())
+        self.priority_input: LaneSide | None = None
+        self.priority_output: LaneSide | None = None
+        self.filter_item: str | None = None
+        self.next_input_side: LaneSide = LaneSide.LEFT
+        self.next_output_side: LaneSide = LaneSide.LEFT
+
+    @property
+    def speed(self) -> int:
+        return get_belt_speed(self.tier)
+
+    def side_cell(self, side: LaneSide) -> tuple[int, int]:
+        return self._side_cells[parse_lane_side(side).index]
+
+    def side_at_cell(self, x: int, y: int) -> LaneSide | None:
+        coord = (x, y)
+        if coord == self._side_cells[0]:
+            return LaneSide.LEFT
+        if coord == self._side_cells[1]:
+            return LaneSide.RIGHT
+        return None
+
+    def output_cell(self, side: LaneSide) -> tuple[int, int]:
+        cx, cy = self.side_cell(side)
+        dx, dy = self.direction.delta()
+        return (cx + dx, cy + dy)
+
+    def get_side_lanes(self, side: LaneSide) -> tuple[Lane, Lane]:
+        return self.sides[parse_lane_side(side).index]
+
+    def get_lane(self, side: LaneSide, lane_side: LaneSide) -> Lane:
+        return self.sides[parse_lane_side(side).index][parse_lane_side(lane_side).index]
+
+    def configure(
+        self,
+        *,
+        priority_input: LaneSide | None = None,
+        priority_output: LaneSide | None = None,
+        filter_item: str | None = None,
+    ) -> None:
+        parsed_in = (
+            parse_lane_side(priority_input) if priority_input is not None else None
+        )
+        parsed_out = (
+            parse_lane_side(priority_output) if priority_output is not None else None
+        )
+        parsed_filter = (
+            validate_item_name(filter_item) if filter_item is not None else None
+        )
+        if parsed_filter is not None and parsed_out is None:
+            raise ValueError("Splitter filter_item requires priority_output to be set")
+
+        self.priority_input = parsed_in
+        self.priority_output = parsed_out
+        self.filter_item = parsed_filter
+
+    def can_drop_item(
+        self,
+        side: LaneSide,
+        lane_side: LaneSide = LaneSide.RIGHT,
+        pos: int = DROP_POS,
+    ) -> bool:
+        return self.get_lane(side, lane_side).can_insert_at(pos)
+
+    def try_drop_item(
+        self,
+        side: LaneSide,
+        uid: int,
+        item_type: str,
+        lane_side: LaneSide = LaneSide.RIGHT,
+        pos: int = DROP_POS,
+    ) -> bool:
+        validated_name = validate_item_name(item_type)
+        lane = self.get_lane(side, lane_side)
+        if not lane.can_insert_at(pos):
+            return False
+        return lane.insert_item(BeltItem(uid=uid, item_type=validated_name, pos=pos))
+
+    def try_take_item(
+        self,
+        side: LaneSide,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> BeltItem | None:
+        for lane in self.get_side_lanes(side):
             front = lane.front_item()
             if front is not None and (predicate is None or predicate(front.item_type)):
                 return lane.take_front_item()
@@ -691,6 +613,7 @@ def create_entity(
     direction: str | Direction | None = None,
     *,
     tier: int = 1,
+    underground_mode: str | UndergroundMode | None = None,
 ) -> Entity:
     et = parse_entity_type(entity_type)
     validated_tier = validate_tier(tier)
@@ -704,9 +627,27 @@ def create_entity(
     elif parsed_dir is not None:
         raise ValueError(f"Entity type {et.value!r} does not take a direction")
 
+    if et is EntityType.UNDERGROUND_BELT:
+        if underground_mode is None:
+            raise ValueError("Underground belt requires underground_mode ('entrance' or 'exit')")
+        assert parsed_dir is not None
+        return UndergroundBelt(
+            x,
+            y,
+            parsed_dir,
+            parse_underground_mode(underground_mode),
+            tier=validated_tier,
+        )
+
+    if underground_mode is not None:
+        raise ValueError(f"Entity type {et.value!r} does not take underground_mode")
+
     if et is EntityType.BELT:
         assert parsed_dir is not None
         return Belt(x, y, parsed_dir, tier=validated_tier)
+    if et is EntityType.SPLITTER:
+        assert parsed_dir is not None
+        return Splitter(x, y, parsed_dir, tier=validated_tier)
     if et is EntityType.INSERTER:
         assert parsed_dir is not None
         return Inserter(x, y, parsed_dir, tier=validated_tier)
@@ -718,7 +659,4 @@ def create_entity(
         return Chest(x, y)
     if et is EntityType.POLE:
         return Pole(x, y)
-    if et is EntityType.GENERATOR:
-        return Generator(x, y)
-
-    raise ValueError(f"Entity type {et.value!r} is not yet implemented")
+    return Generator(x, y)  

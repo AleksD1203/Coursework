@@ -9,19 +9,21 @@ from factory_engine.constants import (
     InserterState,
     LaneSide,
     Rect,
+    UndergroundMode,
     parse_lane_side,
     parse_rect,
     require_strict_int,
 )
 from factory_engine.entities import (
     Assembler,
-    Belt,
     BeltItem,
     Chest,
     Deposit,
     Entity,
     Inserter,
     Miner,
+    Splitter,
+    UndergroundBelt,
 )
 from factory_engine.power import PowerNetwork, PowerSystem
 from factory_engine.world import World
@@ -91,6 +93,10 @@ class EntityView:
     input_buffer: tuple[tuple[str, int], ...] = ()
     output_buffer: tuple[tuple[str, int], ...] = ()
     inventory: tuple[tuple[str, int], ...] = ()
+    underground_mode: UndergroundMode | None = None
+    priority_input: LaneSide | None = None
+    priority_output: LaneSide | None = None
+    filter_item: str | None = None
 
     def input_dict(self) -> dict[str, int]:
         return dict(self.input_buffer)
@@ -104,7 +110,7 @@ class EntityView:
 
 @dataclass(frozen=True, slots=True)
 class BeltItemView:
-    """Read-only snapshot of one item on a belt lane with interpolated world coordinates."""
+    """Read-only snapshot of one item on a conveyor lane with interpolated world coordinates."""
 
     uid: int
     item_type: str
@@ -176,6 +182,36 @@ def build_entity_view(
             entity.direction,
             net_id,
             satisfaction,
+        )
+
+    if isinstance(entity, UndergroundBelt):
+        return EntityView(
+            entity_type=et,
+            x=entity.x,
+            y=entity.y,
+            width=entity.width,
+            height=entity.height,
+            tier=entity.tier,
+            direction=entity.direction,
+            network_id=net_id,
+            satisfaction=satisfaction,
+            underground_mode=entity.mode,
+        )
+
+    if isinstance(entity, Splitter):
+        return EntityView(
+            entity_type=et,
+            x=entity.x,
+            y=entity.y,
+            width=entity.width,
+            height=entity.height,
+            tier=entity.tier,
+            direction=entity.direction,
+            network_id=net_id,
+            satisfaction=satisfaction,
+            priority_input=entity.priority_input,
+            priority_output=entity.priority_output,
+            filter_item=entity.filter_item,
         )
 
     if isinstance(entity, Inserter):
@@ -268,18 +304,20 @@ def build_entity_view(
 
 
 def build_belt_item_view(
-    belt: Belt,
+    tile_x: int,
+    tile_y: int,
+    direction: Direction,
     lane_side: LaneSide,
     item: BeltItem,
 ) -> BeltItemView:
     wx, wy = _belt_item_world_coords_fast(
-        belt.x, belt.y, belt.direction, lane_side, item.pos
+        tile_x, tile_y, direction, lane_side, item.pos
     )
     return BeltItemView(
         item.uid,
         item.item_type,
-        belt.x,
-        belt.y,
+        tile_x,
+        tile_y,
         lane_side,
         item.pos,
         wx,
@@ -323,10 +361,10 @@ def query_belt_item_views(
     belt_system: BeltSystem,
     rect: Rect | tuple[int, int, int, int] | None = None,
 ) -> tuple[BeltItemView, ...]:
-    raw_items = belt_system.get_all_belt_items(world, rect=rect)
+    placements = belt_system.iter_item_placements(world, rect=rect)
     return tuple(
-        build_belt_item_view(belt, lane_side, item)
-        for belt, lane_side, item in raw_items
+        build_belt_item_view(tile_x, tile_y, direction, lane_side, item)
+        for tile_x, tile_y, direction, lane_side, item in placements
     )
 
 

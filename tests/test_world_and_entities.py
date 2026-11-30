@@ -26,26 +26,28 @@ from factory_engine.constants import (
     validate_item_name,
     validate_tier,
 )
+from factory_engine.buffers import ItemBuffer
 from factory_engine.entities import (
     Assembler,
     Belt,
     BeltItem,
     Chest,
     Deposit,
-    HeldItem,
-    IdleState,
     Inserter,
-    ItemBuffer,
     Lane,
     Miner,
     Pole,
-    SwingingBackState,
-    SwingingToDropState,
-    WaitingDropState,
-    build_inserter_state,
     create_entity,
 )
 from factory_engine.world import World
+from factory_engine.inserters import (
+    HeldItem,
+    IdleState,
+    SwingingToDropState, 
+    WaitingDropState, 
+    SwingingBackState, 
+    build_inserter_state,
+)
 
 
 def test_directions():
