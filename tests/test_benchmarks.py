@@ -1,56 +1,24 @@
-from factory_engine import FactoryEngine, LaneSide
+import time
+from typing import Any
+
+import pytest
+
+from factory_engine import FactoryEngine
 from factory_engine.constants import SATISFACTION_ONE
+from tests.layouts import build_dense_belt_loops, build_factory_grid
 
 TICK_BUDGET_SEC = 0.0166
 
 
-def _build_active_factory(cols: int, rows: int) -> FactoryEngine:
-    cell_w = 26
-    cell_h = 6
-    e = FactoryEngine(cols * cell_w, rows * cell_h)
-
-    for row in range(rows):
-        oy = row * cell_h
-        for col in range(cols):
-            ox = col * cell_w
-            e.add_resource_patch(ox, oy + 2, 2, 2, "iron-ore", 10000)
-
-            assert e.place_entity("generator", ox, oy)
-            for px in (2, 9, 16, 23):
-                assert e.place_entity("pole", ox + px, oy + 1)
-
-            assert e.place_entity("miner", ox, oy + 2)
-            assert e.place_entity("inserter", ox + 2, oy + 2, "E")
-            for bx in range(3, 10):
-                assert e.place_entity("belt", ox + bx, oy + 2, "E")
-            assert e.place_entity("inserter", ox + 10, oy + 2, "E")
-
-            assert e.place_entity("assembler", ox + 11, oy + 2)
-            assert e.set_recipe(ox + 11, oy + 2, "iron-plate")
-            assert e.place_entity("inserter", ox + 14, oy + 2, "E")
-            for bx in (15, 16):
-                assert e.place_entity("belt", ox + bx, oy + 2, "E")
-            assert e.place_entity("inserter", ox + 17, oy + 2, "E")
-
-            assert e.place_entity("assembler", ox + 18, oy + 2)
-            assert e.set_recipe(ox + 18, oy + 2, "gear")
-            assert e.place_entity("inserter", ox + 21, oy + 2, "E")
-            for bx in (22, 23):
-                assert e.place_entity("belt", ox + bx, oy + 2, "E")
-            assert e.place_entity("inserter", ox + 24, oy + 2, "E")
-            assert e.place_entity("chest", ox + 25, oy + 2)
-
-            assert e.drop_item_on_belt(ox + 3, oy + 2, "iron-ore", LaneSide.LEFT)
-            assert e.drop_item_on_belt(ox + 8, oy + 2, "iron-ore", LaneSide.RIGHT)
-            assert e.drop_item_on_belt(ox + 15, oy + 2, "iron-plate", LaneSide.LEFT)
-            assert e.drop_item_on_belt(ox + 16, oy + 2, "iron-plate", LaneSide.RIGHT)
-
-    return e
+def _require_benchmarks_enabled(benchmark: Any) -> None:
+    if getattr(benchmark, "disabled", False):
+        pytest.skip("Budget benchmark skipped because --benchmark-disable is active")
 
 
 def test_benchmark_active_factory_2600_entities(benchmark):
-    e = _build_active_factory(cols=10, rows=10)
-    assert len(e._world.entities) == 2600
+    _require_benchmarks_enabled(benchmark)
+    e = build_factory_grid(cols=10, rows=10)
+    assert len(e.get_entities()) == 2600
 
     e.tick(250)
     e.validate_state()
@@ -65,47 +33,57 @@ def test_benchmark_active_factory_2600_entities(benchmark):
     assert counts.get("gear", 0) > 0
 
     benchmark.pedantic(e.tick, args=(1,), rounds=30, iterations=1, warmup_rounds=5)
+    assert benchmark.stats["mean"] < TICK_BUDGET_SEC
 
-    if benchmark.stats is not None:
-        assert benchmark.stats["mean"] < TICK_BUDGET_SEC
+
+def test_benchmark_sleeping_factory_10400_entities(benchmark):
+    _require_benchmarks_enabled(benchmark)
+    sleeping = build_factory_grid(cols=20, rows=20, active_cells=2, use_sleeping=True)
+    assert len(sleeping.get_entities()) == 10400
+
+    sleeping.tick(250)
+    active_counts = sleeping._scheduler.active_counts()
+    assert active_counts["miners"] <= 2
+    assert active_counts["assemblers"] <= 4
+    assert active_counts["belt_components"] <= 6
+
+    sample_sleeping_miner = sleeping.get_entity_at(26, 2)
+    assert sample_sleeping_miner is not None
+    assert sample_sleeping_miner.satisfaction == SATISFACTION_ONE
+
+    benchmark.pedantic(
+        sleeping.tick, args=(1,), rounds=30, iterations=1, warmup_rounds=5
+    )
+    sleeping_mean = benchmark.stats["mean"]
+    assert sleeping_mean < TICK_BUDGET_SEC
+
+    plain = build_factory_grid(cols=20, rows=20, active_cells=2, use_sleeping=False)
+    plain.tick(5)
+    plain_rounds = 15
+    t0 = time.perf_counter()
+    plain.tick(plain_rounds)
+    plain_mean = (time.perf_counter() - t0) / plain_rounds
+
+    assert plain_mean >= sleeping_mean * 3.0
 
 
 def test_benchmark_dense_belt_loops_2500_items(benchmark):
-    width = 50
-    height = 50
-    e = FactoryEngine(width, height)
+    _require_benchmarks_enabled(benchmark)
+    e = build_dense_belt_loops(width=50, height=50)
 
-    for r in range(height // 2):
-        y_top = r * 2
-        y_bot = y_top + 1
-        for x in range(width - 1):
-            assert e.place_entity("belt", x, y_top, "E")
-        assert e.place_entity("belt", width - 1, y_top, "S")
-
-        for x in range(width - 1, 0, -1):
-            assert e.place_entity("belt", x, y_bot, "W")
-        assert e.place_entity("belt", 0, y_bot, "N")
-
-    for y in range(height):
-        for x in range(0, width, 2):
-            assert e.drop_item_on_belt(x, y, "iron-ore", LaneSide.LEFT)
-            assert e.drop_item_on_belt(x, y, "iron-plate", LaneSide.RIGHT)
-
-    assert len(e._world.entities) == 2500
+    assert len(e.get_entities()) == 2500
     assert sum(e.count_all_items().values()) == 2500
 
     e.tick(10)
     e.validate_state()
 
     benchmark.pedantic(e.tick, args=(1,), rounds=30, iterations=1, warmup_rounds=5)
-
-    if benchmark.stats is not None:
-        assert benchmark.stats["mean"] < TICK_BUDGET_SEC
+    assert benchmark.stats["mean"] < TICK_BUDGET_SEC
 
 
 def test_benchmark_json_round_trip_520_entities(benchmark):
-    e = _build_active_factory(cols=5, rows=4)
-    assert len(e._world.entities) == 520
+    e = build_factory_grid(cols=5, rows=4)
+    assert len(e.get_entities()) == 520
     e.tick(150)
 
     def round_trip() -> FactoryEngine:
@@ -116,18 +94,18 @@ def test_benchmark_json_round_trip_520_entities(benchmark):
 
 
 def test_benchmark_snapshot_2600_entities(benchmark):
-    e = _build_active_factory(cols=10, rows=10)
+    _require_benchmarks_enabled(benchmark)
+    e = build_factory_grid(cols=10, rows=10)
     e.tick(100)
 
     snap = benchmark.pedantic(e.snapshot, rounds=20, iterations=1, warmup_rounds=3)
     assert len(snap.entities) == 2600
-
-    if benchmark.stats is not None:
-        assert benchmark.stats["mean"] < TICK_BUDGET_SEC
+    assert benchmark.stats["mean"] < TICK_BUDGET_SEC
 
 
 def test_benchmark_topology_and_power_rebuild_2600_entities(benchmark):
-    e = _build_active_factory(cols=10, rows=10)
+    _require_benchmarks_enabled(benchmark)
+    e = build_factory_grid(cols=10, rows=10)
     e.tick(10)
 
     def rebuild() -> None:
@@ -135,6 +113,62 @@ def test_benchmark_topology_and_power_rebuild_2600_entities(benchmark):
         e._sync_systems()
 
     benchmark.pedantic(rebuild, rounds=20, iterations=1, warmup_rounds=3)
+    assert benchmark.stats["mean"] < 0.05
 
-    if benchmark.stats is not None:
-        assert benchmark.stats["mean"] < 0.05
+
+class _CountingCells(list):
+    def __init__(self, items: list[Any]) -> None:
+        super().__init__(items)
+        self.reads = 0
+
+    def __getitem__(self, index: Any) -> Any:
+        self.reads += 1
+        return super().__getitem__(index)
+
+
+class _ForbiddenScanDict(dict):
+    def __iter__(self):
+        raise AssertionError("O(1) lookup must not scan entities/by_type")
+
+    def values(self):
+        raise AssertionError("O(1) lookup must not scan entities/by_type")
+
+    def items(self):
+        raise AssertionError("O(1) lookup must not scan entities/by_type")
+
+
+def test_get_entity_at_o1_constant_time():
+    """Deterministically verify get_entity_at performs exactly 1 array lookup independent of N."""
+    for entity_count, grid_side in ((10, 20), (4000, 120)):
+        e = FactoryEngine(grid_side, grid_side)
+        assert e.place_entity("assembler", 0, 0)
+        placed = 1
+        for y in range(4, grid_side):
+            for x in range(grid_side):
+                if placed >= entity_count:
+                    break
+                assert e.place_entity("chest", x, y)
+                placed += 1
+            if placed >= entity_count:
+                break
+        assert len(e.get_entities()) == entity_count
+
+        # Warm up derived caches once so query reads directly from the spatial index.
+        assert e.get_entity_at(0, 0) is not None
+
+        counting_cells = _CountingCells(e._world.cells)
+        e._world.cells = counting_cells
+        e._world.entities = _ForbiddenScanDict(e._world.entities)
+        e._world.by_type = _ForbiddenScanDict(e._world.by_type)
+
+        # Primary cell hit, multi-tile secondary cell hit, empty cell, and out-of-bounds.
+        v_hit = e.get_entity_at(0, 0)
+        v_secondary = e.get_entity_at(2, 2)
+        v_empty = e.get_entity_at(3, 0)
+        v_oob = e.get_entity_at(-1, -1)
+
+        assert v_hit is not None and v_secondary == v_hit
+        assert v_empty is None
+        assert v_oob is None
+        assert counting_cells.reads == 3
+        

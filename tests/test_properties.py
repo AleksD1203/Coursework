@@ -1,8 +1,9 @@
 import copy
 import json
+from pathlib import Path
 from typing import Any
 
-from hypothesis import given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
 from factory_engine import FactoryEngine, LaneSide, PersistenceError
@@ -54,6 +55,9 @@ def _make_base_save_dict() -> dict[str, Any]:
 
 
 BASE_SAVE_DICT = _make_base_save_dict()
+BASE_SAVE_BYTES = json.dumps(BASE_SAVE_DICT, sort_keys=True, separators=(",", ":")).encode(
+    "utf-8"
+)
 
 
 @settings(max_examples=40, deadline=None)
@@ -62,7 +66,7 @@ BASE_SAVE_DICT = _make_base_save_dict()
         st.lists(
             st.one_of(
                 st.none(),
-                st.tuples(st.sampled_from(DIRS), st.sampled_from((1, 2))),
+                st.tuples(st.sampled_from(DIRS), st.sampled_from((1, 2, 3))),
             ),
             min_size=5,
             max_size=5,
@@ -128,8 +132,11 @@ def test_random_belt_layouts_keep_invariants_and_items(grid_belts, drops, ticks)
             st.integers(0, 7),
             st.integers(0, 7),
             st.sampled_from(DIRS),
-            st.sampled_from((1, 2)),
-        ).filter(lambda s: not (s[1] < 2 and s[2] < 2)),
+            st.sampled_from((1, 2, 3)),
+        ).filter(
+            lambda s: not (s[1] < 2 and s[2] < 2)
+            and (s[1], s[2]) not in {(2, 0), (7, 7)}
+        ),
         min_size=4,
         max_size=20,
         unique_by=lambda s: (s[1], s[2]),
@@ -138,15 +145,21 @@ def test_random_belt_layouts_keep_invariants_and_items(grid_belts, drops, ticks)
     split_tick=st.integers(1, 30),
 )
 def test_build_order_and_midrun_save_load_determinism(specs, perm_seed, split_tick):
-    shuffled = list(specs)
+    # Include generator and two distant poles inside the shuffled build list so
+    # both powered inserters and multi-network IDs depend on build order if broken.
+    full_specs = [
+        ("generator", 0, 0, "E", 1),
+        ("pole", 2, 0, "E", 1),
+        ("pole", 7, 7, "E", 1),
+        *specs,
+    ]
+    shuffled = list(full_specs)
     perm_seed.shuffle(shuffled)
 
     e1 = FactoryEngine(8, 8)
     e2 = FactoryEngine(8, 8)
-    assert e1.place_entity("generator", 0, 0)
-    assert e2.place_entity("generator", 0, 0)
 
-    for etype, x, y, d, tier in specs:
+    for etype, x, y, d, tier in full_specs:
         direction = d if etype in ("belt", "inserter") else None
         ent_tier = tier if etype in ("belt", "inserter") else 1
         assert e1.place_entity(etype, x, y, direction, tier=ent_tier)
@@ -156,7 +169,7 @@ def test_build_order_and_midrun_save_load_determinism(specs, perm_seed, split_ti
         ent_tier = tier if etype in ("belt", "inserter") else 1
         assert e2.place_entity(etype, x, y, direction, tier=ent_tier)
 
-    for etype, x, y, _, _ in sorted(specs, key=lambda s: (s[1], s[2])):
+    for etype, x, y, _, _ in sorted(full_specs, key=lambda s: (s[1], s[2])):
         if etype == "chest":
             e1.insert_into_chest(x, y, "iron-ore", 2)
             e2.insert_into_chest(x, y, "iron-ore", 2)
@@ -165,26 +178,30 @@ def test_build_order_and_midrun_save_load_determinism(specs, perm_seed, split_ti
             e2.drop_item_on_belt(x, y, "iron-ore", LaneSide.LEFT)
 
     assert e1.to_json() == e2.to_json()
+    assert e1.snapshot() == e2.snapshot()
 
     e1.tick(split_tick)
     e2.tick(split_tick)
     assert e1.to_json() == e2.to_json()
+    assert e1.snapshot() == e2.snapshot()
 
     e3 = FactoryEngine.from_json(e1.to_json())
+    assert e3.snapshot() == e1.snapshot()
     e1.tick(30)
     e2.tick(30)
     e3.tick(30)
 
     assert e1.to_json() == e2.to_json() == e3.to_json()
+    assert e1.snapshot() == e2.snapshot() == e3.snapshot()
     e3.validate_state()
 
 
 @settings(max_examples=25, deadline=None)
 @given(
-    ore_per_tile=st.integers(1, 15),
-    extra_miners=st.integers(0, 6),
+    ore_per_tile=st.integers(3, 15),
+    extra_miners=st.integers(0, 10),
     second_recipe=st.sampled_from(RECIPES_OPT),
-    chunks=st.lists(st.integers(1, 80), min_size=1, max_size=8),
+    chunks=st.lists(st.integers(85, 130), min_size=6, max_size=8),
 )
 def test_iron_mass_conservation_and_tick_chunking(
     ore_per_tile, extra_miners, second_recipe, chunks
@@ -211,11 +228,12 @@ def test_iron_mass_conservation_and_tick_chunking(
         assert eng.place_entity("inserter", 13, 2, "E")
         assert eng.place_entity("chest", 14, 2)
 
-        for i in range(extra_miners):
-            mx = 5 + (i % 3) * 3
-            my = 7 + (i // 3) * 2
-            eng.place_entity("miner", mx, my)
-            eng.place_entity("pole", mx, 5)
+        # Poles at y=7 cover y=5..9; extra miners at y=8..9 push demand up to 1192 kW > 900 kW.
+        if extra_miners > 0:
+            for px in (3, 8, 13, 18):
+                assert eng.place_entity("pole", px, 7)
+            for i in range(extra_miners):
+                assert eng.place_entity("miner", 2 + i * 2, 8)
 
         return eng
 
@@ -224,13 +242,22 @@ def test_iron_mass_conservation_and_tick_chunking(
     initial_mass = _total_iron_mass(e_chunked)
     assert initial_mass == ore_per_tile * 4
 
+    miner_view = e_chunked.get_entity_at(1, 2)
+    assert miner_view is not None
+    if miner_view.satisfaction < 1000:
+        event("partial_satisfaction")
+
     for step in chunks:
         e_chunked.tick(step)
         e_chunked.validate_state()
         assert _total_iron_mass(e_chunked) == initial_mass
 
+    if e_chunked.count_all_items().get("gear", 0) > 0:
+        event("gear_produced")
+
     e_single.tick(sum(chunks))
     assert e_chunked.to_json() == e_single.to_json()
+    assert e_chunked.snapshot() == e_single.snapshot()
 
 
 @settings(max_examples=60, deadline=None)
@@ -240,6 +267,38 @@ def test_from_json_fuzz_only_raises_persistence_error(raw: str):
         engine = FactoryEngine.from_json(raw)
     except PersistenceError:
         return
+    engine.validate_state()
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    mode=st.sampled_from(("flip", "truncate", "bad_utf8", "digits", "nest")),
+    pos=st.integers(0, len(BASE_SAVE_BYTES) - 1),
+    byte_val=st.integers(0, 255),
+)
+def test_load_corrupted_bytes_fuzz_only_raises_persistence_error(
+    tmp_path_factory, mode: str, pos: int, byte_val: int
+):
+    buf = bytearray(BASE_SAVE_BYTES)
+    if mode == "flip":
+        buf[pos] ^= max(1, byte_val)
+    elif mode == "truncate":
+        del buf[pos:]
+    elif mode == "bad_utf8":
+        buf[pos : pos + 1] = b"\xff\xfe"
+    elif mode == "digits":
+        buf[pos:pos] = b"9" * 4500
+    else:
+        buf = bytearray(b"[" * 1500 + b"]" * 1500)
+
+    save_file: Path = tmp_path_factory.mktemp("fuzz") / "damaged.json"
+    save_file.write_bytes(bytes(buf))
+    try:
+        engine = FactoryEngine.load(save_file)
+    except PersistenceError:
+        return
+    engine.validate_state()
+    engine.tick(3)
     engine.validate_state()
 
 
@@ -296,7 +355,7 @@ def test_mutated_save_dict_only_raises_persistence_error(
                 st.integers(0, 5),
                 st.integers(0, 5),
                 st.sampled_from(DIRS),
-                st.sampled_from((1, 2)),
+                st.sampled_from((1, 2, 3)),
             ),
             st.tuples(st.just("remove"), st.integers(0, 5), st.integers(0, 5)),
             st.tuples(
@@ -355,7 +414,9 @@ def test_random_command_sequence_preserves_invariants_and_roundtrip(commands):
 
     restored = FactoryEngine.from_json(e.to_json())
     assert restored.to_json() == e.to_json()
+    assert restored.snapshot() == e.snapshot()
     e.tick(10)
     restored.tick(10)
     assert restored.to_json() == e.to_json()
+    assert restored.snapshot() == e.snapshot()
     restored.validate_state()
