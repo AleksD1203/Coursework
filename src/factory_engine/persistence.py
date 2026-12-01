@@ -487,10 +487,15 @@ def world_to_json(world: World) -> str:
 def world_from_json(raw_json: str) -> World:
     if not isinstance(raw_json, str):
         raise PersistenceError(f"Expected JSON string, got {type(raw_json).__name__}")
-    if (
-        len(raw_json) > MAX_SAVE_BYTES
-        or len(raw_json.encode("utf-8")) > MAX_SAVE_BYTES
-    ):
+    if len(raw_json) > MAX_SAVE_BYTES:
+        raise PersistenceError(
+            f"Save payload exceeds maximum size of {MAX_SAVE_BYTES} bytes"
+        )
+    try:
+        encoded_len = len(raw_json.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise PersistenceError(f"Invalid Unicode in JSON string: {exc}") from exc
+    if encoded_len > MAX_SAVE_BYTES:
         raise PersistenceError(
             f"Save payload exceeds maximum size of {MAX_SAVE_BYTES} bytes"
         )

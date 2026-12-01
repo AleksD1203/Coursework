@@ -171,19 +171,6 @@ def build_entity_view(
         satisfaction = 0
 
     et = entity.entity_type
-    if et in _SIMPLE_ENTITY_TYPES:
-        return EntityView(
-            et,
-            entity.x,
-            entity.y,
-            entity.width,
-            entity.height,
-            entity.tier,
-            entity.direction,
-            net_id,
-            satisfaction,
-        )
-
     if isinstance(entity, UndergroundBelt):
         return EntityView(
             entity_type=et,
